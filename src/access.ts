@@ -1,4 +1,4 @@
-// Cloudflare Access guards /oauth/approve and /backends, and adds a signed JWT to every request it lets through.
+// Cloudflare Access guards /oauth/approve, /backends and /admin, and adds a signed JWT to every request it lets through.
 // The Worker checks that JWT itself, so a request that reaches the Worker without passing Access (a missing or
 // edited Access app) is still refused. Two kinds of caller get through: the owner, signed in with the email code
 // (the JWT carries an email), and a server holding the registration service token (common_name, no email).

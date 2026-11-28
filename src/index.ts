@@ -31,8 +31,8 @@ export default {
       const metadata = discovery(url.pathname);
       if (metadata) return metadata;
     }
-    if (["/oauth/register", "/oauth/authorize", "/oauth/approve", "/oauth/token", "/oauth/revoke", "/backends"].includes(url.pathname) ||
-      url.pathname.startsWith("/backends/")) {
+    if (["/oauth/register", "/oauth/authorize", "/oauth/approve", "/oauth/continue", "/oauth/wait.js", "/oauth/token", "/oauth/revoke", "/backends"].includes(url.pathname) ||
+      url.pathname.startsWith("/backends/") || url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
       const stub = oauthStub(env);
       if (!stub) return new Response("OAuth storage unavailable", { status: 503 });
       return stub.fetch(request);

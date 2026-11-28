@@ -31,6 +31,9 @@ function token(env: UpstreamEnv, backend: Backend): string | undefined {
 export function configured(env: UpstreamEnv, backend: Backend): boolean {
   return token(env, backend) !== undefined && endpoint(env, backend) !== undefined;
 }
+export function tokenConfigured(env: UpstreamEnv, backend: Backend): boolean {
+  return token(env, backend) !== undefined;
+}
 
 let nextId = 0;
 export async function rpc(env: UpstreamEnv, backend: Backend, method: string, params: Record<string, unknown>, name?: string, timeoutMs = TIMEOUT_MS, client?: string): Promise<Record<string, unknown>> {
@@ -108,8 +111,9 @@ const lists = new Map<string, { expires: number; url?: string; token?: string; t
 /** Tests only: forget every cached tool list. */
 export function resetListCache(): void { lists.clear(); }
 
-export async function listTools(env: UpstreamEnv, backend: Backend): Promise<UpstreamTool[]> {
-  const cached = lists.get(backend.id);
+/** fresh: ask the backend now and replace the cached entry (the dashboard's connection test). */
+export async function listTools(env: UpstreamEnv, backend: Backend, fresh = false): Promise<UpstreamTool[]> {
+  const cached = fresh ? undefined : lists.get(backend.id);
   if (cached && cached.expires > Date.now() && cached.url === backend.url && cached.token === backend.token) {
     if (cached.tools) return cached.tools;
     throw new UpstreamError(cached.error ?? `${backend.id} is unavailable`);

@@ -17,7 +17,10 @@ for shell on the owner's machines (see below).
   backend tool with fixed arguments and fire when its result changes. Delivery by poll (stateless, the
   cursor is the result hash) or webhook (signed with Standard Webhooks, checked on a Durable Object alarm).
   The whole result is compared, so a tool whose output carries live counters (Reddit scores) fires on
-  almost every check. A revoked grant's webhook subscriptions run until they expire (at most 24 hours).
+  almost every check. Revoking a grant from the admin dashboard, or changing its profile there, deletes its
+  webhook subscriptions at once (one that is being created at that moment can survive: it shows in the dashboard's
+  subscription list, where it can be deleted). A grant that ends another way (refresh token replay, a new `OAUTH_GENERATION`,
+  `/oauth/revoke`, expiry) leaves them running until they expire (at most 24 hours).
 - **A failing backend is skipped.** Its tool list is retried once a minute (6 s limit); the other
   backends keep working and `search_tools` reports it as unavailable.
 - **Both protocol eras.** MCP 2026-07-28 requests and the 2025-era `initialize` handshake on the same URL.
@@ -73,8 +76,9 @@ curl -s -X PUT https://mcp-gateway.yulin0629.workers.dev/backends/<id> \
 
 `url` and `token` are required; `profiles` defaults to `personal` (`all` reaches every backend anyway). The body
 is at most 8 KB: a token up to 2048 characters, `title` and `summary` one line each, `notes` up to 1500 characters. The
-same request again replaces the entry; `DELETE /backends/<id>` removes it (404 if it is not registered); `GET /backends` lists them without
-tokens. The owner's Access session cookie (`-b <cookie jar>`) works in place of the two headers. Whoever holds
+same request again replaces the entry; without `token` it keeps the stored one, as long as `url` is unchanged.
+`DELETE /backends/<id>` removes it (404 if it is not registered); `GET /backends` lists them without
+tokens. These routes and the dashboard's server operations are the same code. The owner's Access session cookie (`-b <cookie jar>`) works in place of the two headers. Whoever holds
 the service token can register, replace or remove a backend in any profile, so it stays on the owner's
 machines; it cannot approve a grant. Every isolate reloads the list within 30 s. Registered backends and
 their tokens live in the `OAuthState` Durable Object. A Worker on the same account is not reachable by its workers.dev URL from here
@@ -91,6 +95,49 @@ A backend must answer stateless MCP 2026-07-28 requests with Bearer authenticati
 carry `annotations.readOnlyHint`. A tool without `readOnlyHint: true` counts as a write: `call_tool`
 refuses it and events cannot watch it.
 
+## Admin dashboard
+
+`https://mcp-gateway.yulin0629.workers.dev/admin`, behind the same Access app as `/oauth/approve`, for the owner's
+login only (the registration service token gets 403). One server-rendered page:
+
+| Section | Shows | Changes |
+|---|---|---|
+| Servers | built-in and registered backends, reachable or the error, tool count | test a connection; add, update or remove a registered one |
+| Connectors | every grant: chat product, client name, label, resource, profile, approved, last active, expiry | set a label, change the profile within what the resource carries, revoke |
+| Pending approvals | live authorization flows, each with its pairing code | approve with a profile, deny |
+| Event subscriptions | webhook subscriptions, read from `EventHub` | delete |
+
+"Last active" is the grant's last token refresh (about hourly for a client in use); no MCP request writes storage for
+it. A subscription polls with the profile it was made with, so revoking a connector or changing its profile here
+deletes that connector's subscriptions at once (`subscriptionsRemoved` in the JSON answer). A grant that ends another
+way leaves them until they expire.
+
+Every action is one entry in `src/admin/ops.ts`. The page's forms, the JSON API and the WebMCP tools are generated
+from that table, and every `/admin` path passes one gate first (`src/admin/route.ts`): the owner's Access JWT, no
+other site's `Origin`, no cross-site fetch. The page works without JavaScript: each form posts and the page reloads.
+
+Scripts use the JSON form with an Access session cookie and no `Origin`:
+
+```bash
+curl -s -b <Access session cookie jar> https://mcp-gateway.yulin0629.workers.dev/admin/api   # operations and input schemas
+curl -s -b <Access session cookie jar> https://mcp-gateway.yulin0629.workers.dev/admin/api/list_connectors
+curl -s -b <Access session cookie jar> https://mcp-gateway.yulin0629.workers.dev/admin/api/set_connector \
+  -H 'Content-Type: application/json' -d '{"grant": "<id from list_connectors>", "label": "ChatGPT UK", "profile": "all"}'
+```
+
+A read operation is a `GET`, a write is a `POST` with a JSON body: a form body is accepted only from the page itself,
+with the gateway's own `Origin`. The answer is `{"ok": true, "value": ...}`, or
+`{"ok": false, "error": "not_found" | "invalid" | "conflict", "message": "..."}` with status 404, 400 or 409.
+When `EventHub` does not answer, a subscription operation fails with `"unavailable"` and status 503, and the page shows
+that section as unreadable instead of empty.
+In JSON, `"label": ""` removes a label; in the page's form an empty field means "no change".
+
+WebMCP lets an AI agent in the owner's browser use the page. It needs Chromium 146 or later with
+`chrome://flags/#enable-webmcp-testing`, or an Origin Trial token in the Worker variable `WEBMCP_ORIGIN_TRIAL` (sent
+as the `Origin-Trial` header). Each write operation is a form the browser offers as a tool: the agent fills it and the
+owner presses the button; only `test_server` may be submitted without the owner. `/admin/webmcp.js` registers the
+read operations. `src/admin/webmcp.ts` is the only file that holds WebMCP names.
+
 ## Authorization
 
 Every client authenticates with an OAuth access token; there is no static token.
@@ -100,8 +147,8 @@ Every client authenticates with an OAuth access token; there is no static token.
   callbacks in one registration, so a registration may carry up to 8). Refused registrations are logged
   (`wrangler tail`) to find a new client's callback. Client ID Metadata Documents are not advertised, because
   ChatGPT switches to them as soon as a server does and its fetch of the metadata has failed before.
-- Approving a flow: `/oauth/approve` sits behind a Cloudflare Access app (paths `/oauth/approve` and
-  `/backends` on the gateway's hostname; one policy lets the owner in by email code, another lets the
+- Approving a flow: `/oauth/approve` sits behind a Cloudflare Access app (paths `/oauth/approve`, `/backends`
+  and `/admin` on the gateway's hostname; one policy lets the owner in by email code, another lets the
   registration service token in). The Worker also checks the JWT Access adds
   (`Cf-Access-Jwt-Assertion`: signature from the team's certs, issuer, audience, expiry), so a request that did
   not pass Access is refused, and it approves only for a JWT that carries the owner's login (an email), never for
@@ -115,6 +162,10 @@ Every client authenticates with an OAuth access token; there is no static token.
 
   The response is `{"redirect": "..."}`; send the browser there. A `/machines/mcp` flow needs no `profile`
   (it is always `machines`). A POST with any other `Origin` than the gateway is refused.
+- Approving a flow that started in a browser without the Access login: the consent page shows a six-digit pairing
+  code. Approve the row with the same code under "Pending approvals" in the dashboard, then press "繼續" on the
+  consent page (with JavaScript it continues by itself). The dashboard only records the decision; the code is issued
+  by `POST /oauth/continue`, which is outside Access and answers only the browser that holds the flow's cookie.
 - A grant lasts 30 days from its last refresh, and at most a year from approval. Refresh tokens rotate; replaying
   a used one revokes the grant.
 - Every grant carries `OAUTH_GENERATION`; setting a new value revokes every grant at once.
@@ -126,6 +177,7 @@ Every client authenticates with an OAuth access token; there is no static token.
 | `OAUTH_GENERATION` | stamped on every grant; a new value revokes all of them |
 | `ACCESS_TEAM_DOMAIN` | the Access team domain (`<team>.cloudflareaccess.com`) |
 | `ACCESS_AUD` | the Application Audience (AUD) tag of the Access app in front of `/oauth/approve` |
+| `WEBMCP_ORIGIN_TRIAL` | optional: a WebMCP Origin Trial token for the gateway's origin, sent with the dashboard page |
 | `FXTWITTER_TOKEN` | fxtwitter-mcp's `MCP_BEARER_TOKEN` |
 | `REDDITAPIS_TOKEN`, `DISCORD_TOKEN`, `AZURE_BOARDS_TOKEN`, `THREADS_TOKEN`, `FACEBOOK_TOKEN` | the `GATEWAY_TOKEN` secret set on those Workers |
 | `DEVSPACE_M2_TOKEN`, `DEVSPACE_M4_TOKEN`, `DEVSPACE_MBP_TOKEN`, `DEVSPACE_ORACLE_TOKEN` | `staticBearerToken` in `~/.devspace/auth.json` on that machine |

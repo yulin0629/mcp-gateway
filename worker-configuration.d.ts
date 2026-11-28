@@ -2,6 +2,7 @@ interface Env {
   OAUTH_GENERATION?: string;
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;
+  WEBMCP_ORIGIN_TRIAL?: string;
   OAUTH_STATE: DurableObjectNamespace;
   EVENT_HUB: DurableObjectNamespace;
   FXTWITTER: Fetcher;

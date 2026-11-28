@@ -180,10 +180,35 @@ interface Subscription {
   hash: string; intervalMs: number; nextRun: number; expires: number;
   lastDeliveryAt?: string; lastError?: DeliveryError | null; failedSince?: string;
 }
+/** A subscription as the admin dashboard lists it: without the signing secret, and only the origin of the callback. */
+export interface SubscriptionInfo {
+  id: string;
+  /** The id of the grant that subscribed. */
+  grant: string;
+  profile: string;
+  server: string;
+  tool: string;
+  arguments: Record<string, unknown>;
+  callbackOrigin: string;
+  intervalMinutes: number;
+  nextRunAt: number;
+  expiresAt: number;
+  lastDeliveryAt?: string;
+  lastError?: string;
+  failedSince?: string;
+}
+function info(sub: Subscription): SubscriptionInfo {
+  return {
+    id: sub.id, grant: sub.principal, profile: sub.profile, server: sub.args.server, tool: sub.args.tool, arguments: sub.args.arguments,
+    callbackOrigin: validCallback(sub.url)?.origin ?? "", intervalMinutes: Math.round(sub.intervalMs / 60_000), nextRunAt: sub.nextRun, expiresAt: sub.expires,
+    ...(sub.lastDeliveryAt ? { lastDeliveryAt: sub.lastDeliveryAt } : {}), ...(sub.lastError ? { lastError: sub.lastError } : {}),
+    ...(sub.failedSince ? { failedSince: sub.failedSince } : {}),
+  };
+}
 interface HubStorage {
   get<T>(key: string): Promise<T | undefined>;
   put<T>(key: string, value: T): Promise<void>;
-  delete(key: string): Promise<unknown>;
+  delete(key: string): Promise<boolean>;
   list<T>(options?: { prefix?: string }): Promise<Map<string, T>>;
   getAlarm(): Promise<number | null>;
   setAlarm(time: number): Promise<void>;
@@ -200,8 +225,22 @@ export class EventHub {
     const body = await request.json() as Record<string, unknown>;
     if (path === "/subscribe") return Response.json(await this.subscribe(body as unknown as SubscribeInput));
     if (path === "/unsubscribe") {
-      await this.storage.delete(`sub:${String(body.id)}`);
-      return Response.json({});
+      return Response.json({ removed: await this.storage.delete(`sub:${String(body.id)}`) });
+    }
+    // A grant that was revoked, or moved to another profile, from the admin dashboard: all it subscribed to goes.
+    if (path === "/unsubscribe-grant") {
+      let removed = 0;
+      for (const [key, sub] of await this.storage.list<Subscription>({ prefix: "sub:" })) {
+        if (sub.principal === body.principal && await this.storage.delete(key)) removed++;
+      }
+      return Response.json({ removed });
+    }
+    // For the admin dashboard, which reads and deletes subscriptions here instead of keeping a copy.
+    // debt: ceiling: every subscription in one answer, at most 20 per grant, so tens of grants; upgrade: a cursor
+    // and a page size once the answer nears the Durable Object's 128 MB or the page grows too long to read.
+    if (path === "/list") {
+      const live = [...(await this.storage.list<Subscription>({ prefix: "sub:" })).values()].filter((sub) => sub.expires > Date.now());
+      return Response.json({ subscriptions: live.map(info) });
     }
     return new Response(null, { status: 404 });
   }
@@ -259,9 +298,11 @@ export class EventHub {
     } };
   }
 
-  // debt: ceiling: the alarm trusts the stored profile and does not recheck the grant, so a revoked grant's
-  // subscriptions keep delivering until they expire (at most TTL_MS); upgrade: delete a family's subscriptions
-  // from the OAuth revoke path if grants are ever handed to someone else.
+  // debt: ceiling: the alarm trusts the stored profile and does not recheck the grant. The admin dashboard
+  // deletes a grant's subscriptions when it revokes the grant or changes its profile; a grant that ends another
+  // way (refresh token replay, a new OAUTH_GENERATION, /oauth/revoke, expiry) keeps delivering until its
+  // subscriptions expire (at most TTL_MS); upgrade: call /unsubscribe-grant from those paths too if grants are
+  // ever handed to someone else.
   async alarm(): Promise<void> {
     await loadRegistered(this.env);
     const now = Date.now();
