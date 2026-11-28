@@ -401,8 +401,9 @@ export class OAuthState {
         // A grant made before `ends` existed expires SESSION_MS after its approval; its year counts from there.
         const ends = value.ends ?? value.expires - SESSION_MS + LIFETIME_MS;
         family = { ...value, ends, expires: Math.min(Date.now() + SESSION_MS, ends) };
-        // The used token stays as a replay marker until cleanup finds its family ended.
-        await store.put(`refresh:${incomingKey}`, { ...old, used: true });
+        // The used token stays as a replay marker until cleanup finds its family ended. Its expiry is still set to
+        // the family's end, so a rollback to the version that went by that expiry keeps detecting replays.
+        await store.put(`refresh:${incomingKey}`, { ...old, used: true, expires: ends });
       }
       await store.put(`family:${id}`, family);
       await store.put<Token>(`access:${accessKey}`, { family: id, expires: Math.min(Date.now() + ACCESS_SECONDS * 1000, family.expires) });
