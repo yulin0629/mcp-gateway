@@ -208,7 +208,7 @@ function info(sub: Subscription): SubscriptionInfo {
 interface HubStorage {
   get<T>(key: string): Promise<T | undefined>;
   put<T>(key: string, value: T): Promise<void>;
-  delete(key: string): Promise<unknown>;
+  delete(key: string): Promise<boolean>;
   list<T>(options?: { prefix?: string }): Promise<Map<string, T>>;
   getAlarm(): Promise<number | null>;
   setAlarm(time: number): Promise<void>;
@@ -225,17 +225,19 @@ export class EventHub {
     const body = await request.json() as Record<string, unknown>;
     if (path === "/subscribe") return Response.json(await this.subscribe(body as unknown as SubscribeInput));
     if (path === "/unsubscribe") {
-      return Response.json({ removed: await this.storage.delete(`sub:${String(body.id)}`) === true });
+      return Response.json({ removed: await this.storage.delete(`sub:${String(body.id)}`) });
     }
     // A grant that was revoked, or moved to another profile, from the admin dashboard: all it subscribed to goes.
     if (path === "/unsubscribe-grant") {
       let removed = 0;
       for (const [key, sub] of await this.storage.list<Subscription>({ prefix: "sub:" })) {
-        if (sub.principal === body.principal && await this.storage.delete(key) === true) removed++;
+        if (sub.principal === body.principal && await this.storage.delete(key)) removed++;
       }
       return Response.json({ removed });
     }
     // For the admin dashboard, which reads and deletes subscriptions here instead of keeping a copy.
+    // debt: ceiling: every subscription in one answer, at most 20 per grant, so tens of grants; upgrade: a cursor
+    // and a page size once the answer nears the Durable Object's 128 MB or the page grows too long to read.
     if (path === "/list") {
       const live = [...(await this.storage.list<Subscription>({ prefix: "sub:" })).values()].filter((sub) => sub.expires > Date.now());
       return Response.json({ subscriptions: live.map(info) });
