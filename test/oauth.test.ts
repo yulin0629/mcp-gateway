@@ -563,3 +563,43 @@ test("a grant made before the one-year end existed still ends a year after its a
   const ends = (await f.storage.get<any>(familyKey)).ends;
   assert.ok(ends > Date.now() + 335 * day && ends <= Date.now() + 336 * day, "the year counts from approval, not from this refresh");
 });
+
+test("a refresh token used before grants could slide still ends the grant when replayed after the old deadline", async () => {
+  const f = setup();
+  const { client, code } = await f.grant();
+  const r0 = (await (await f.exchange(client, code)).json() as { refresh_token: string }).refresh_token;
+  const r1 = (await (await f.refresh(client, r0)).json() as { refresh_token: string }).refresh_token;
+  const day = 24 * 60 * 60 * 1000;
+  // The records as the fixed 30-day session left them on day 29: no recorded end, everything expires tomorrow.
+  const familyKey = `family:${(await f.storage.get<any>(`refresh:${await digest(r0)}`)).family}`;
+  const { ends: _, ...legacy } = await f.storage.get<any>(familyKey);
+  await f.storage.put(familyKey, { ...legacy, expires: Date.now() + day });
+  for (const token of [r0, r1]) {
+    const key = `refresh:${await digest(token)}`;
+    await f.storage.put(key, { ...await f.storage.get<any>(key), expires: Date.now() + day });
+  }
+  const r2 = (await (await f.refresh(client, r1)).json() as { refresh_token: string }).refresh_token;
+  const now = Date.now;
+  Date.now = () => now() + 2 * day;
+  try {
+    await f.state.alarm();
+    assert.equal((await f.refresh(client, r0)).status, 400);
+    assert.equal((await f.refresh(client, r2)).status, 400, "the replay revoked the grant");
+  } finally {
+    Date.now = now;
+  }
+});
+
+test("cleanup drops the used refresh tokens of a grant that has ended", async () => {
+  const f = setup();
+  const { client, code } = await f.grant();
+  let token = (await (await f.exchange(client, code)).json() as { refresh_token: string }).refresh_token;
+  for (let i = 0; i < 3; i++) token = (await (await f.refresh(client, token)).json() as { refresh_token: string }).refresh_token;
+  const used = async () => [...await f.storage.list<any>({ prefix: "refresh:" })].filter(([, value]) => value.used).length;
+  await f.state.alarm();
+  assert.equal(await used(), 3, "kept while the grant lives");
+  const familyKey = `family:${(await f.storage.get<any>(`refresh:${await digest(token)}`)).family}`;
+  await f.storage.put(familyKey, { ...await f.storage.get<any>(familyKey), expires: Date.now() - 1 });
+  await f.state.alarm();
+  assert.equal(await used(), 0);
+});
