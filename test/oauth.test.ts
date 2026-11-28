@@ -547,3 +547,19 @@ test("a grant ends a year after approval however often it refreshes", async () =
     Date.now = now;
   }
 });
+
+test("a grant made before the one-year end existed still ends a year after its approval", async () => {
+  const f = setup();
+  const { client, code } = await f.grant();
+  const tokens = await (await f.exchange(client, code)).json() as { refresh_token: string };
+  const day = 24 * 60 * 60 * 1000;
+  const refreshKey = `refresh:${await digest(tokens.refresh_token)}`;
+  const familyKey = `family:${(await f.storage.get<any>(refreshKey)).family}`;
+  // Approved 29 days ago under the fixed 30-day session: one day left, no recorded end.
+  const { ends: _, ...legacy } = await f.storage.get<any>(familyKey);
+  await f.storage.put(familyKey, { ...legacy, expires: Date.now() + day });
+  await f.storage.put(refreshKey, { ...await f.storage.get<any>(refreshKey), expires: Date.now() + day });
+  assert.equal((await f.refresh(client, tokens.refresh_token)).status, 200);
+  const ends = (await f.storage.get<any>(familyKey)).ends;
+  assert.ok(ends > Date.now() + 335 * day && ends <= Date.now() + 336 * day, "the year counts from approval, not from this refresh");
+});

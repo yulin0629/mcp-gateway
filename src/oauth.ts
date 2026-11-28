@@ -384,7 +384,8 @@ export class OAuthState {
         id = old.family;
         // Sliding: each refresh starts a new SESSION_MS, up to the family's end, so a connector used at least
         // once per period is reconnected once a year at most. Rotation, reuse detection and revocation still end it.
-        const ends = value.ends ?? Date.now() + LIFETIME_MS;
+        // A grant made before `ends` existed expires SESSION_MS after its approval; its year counts from there.
+        const ends = value.ends ?? value.expires - SESSION_MS + LIFETIME_MS;
         family = { ...value, ends, expires: Math.min(Date.now() + SESSION_MS, ends) };
         // Every used token is kept until the family's end, so replaying any of them still revokes the family.
         await store.put(`refresh:${incomingKey}`, { ...old, used: true, expires: ends });
