@@ -769,7 +769,8 @@ function handoff(id: string, pairing: string | undefined): string {
 function handoffPolicy(redirect: string): string {
   return `form-action 'self' ${new URL(redirect).origin}; script-src 'self'; connect-src 'self'`;
 }
-// Asks every three seconds whether the dashboard has decided, then presses the button.
+// Asks whether the dashboard has decided, three seconds after the last answer, then presses the button once.
+// One request at a time: with a fixed interval a slow answer could overlap the next and submit the form twice.
 const WAIT_SCRIPT = `(() => {
   "use strict";
   const form = document.querySelector('form[action="/oauth/continue"]');
@@ -777,12 +778,16 @@ const WAIT_SCRIPT = `(() => {
   if (!form || !status) return;
   const flow = new FormData(form).get("flow");
   status.textContent = "核准後這個頁面會自動繼續。";
-  const timer = setInterval(async () => {
-    let response;
-    try { response = await fetch("/oauth/continue?flow=" + encodeURIComponent(flow), { cache: "no-store" }); } catch { return; }
-    if (!response.ok) { clearInterval(timer); status.textContent = "授權已過期，回到應用程式重新連接。"; return; }
-    if ((await response.json()).decided) { clearInterval(timer); form.submit(); }
-  }, 3000);
+  async function poll() {
+    try {
+      const response = await fetch("/oauth/continue?flow=" + encodeURIComponent(flow), { cache: "no-store" });
+      // Only "no such flow" ends the wait. Anything else (no network, a rate limit, a server error) is asked again.
+      if (response.status === 404) { status.textContent = "授權已過期，回到應用程式重新連接。"; return; }
+      if (response.ok && (await response.json()).decided) { form.submit(); return; }
+    } catch { /* ask again */ }
+    setTimeout(poll, 3000);
+  }
+  setTimeout(poll, 3000);
 })();
 `;
 
