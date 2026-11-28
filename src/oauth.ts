@@ -17,6 +17,8 @@ function defaultProfile(resource: string): string {
 export const SCOPE = "mcp";
 const ACCESS_SECONDS = 3600;
 const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
+// However often it refreshes, a grant ends this long after approval, so a stolen one cannot live forever.
+const LIFETIME_MS = 365 * 24 * 60 * 60 * 1000;
 const FLOW_MS = 10 * 60 * 1000;
 const CODE_MS = 60 * 1000;
 const COOKIE = "__Host-mcp-gateway-oauth-";
@@ -29,7 +31,11 @@ interface Flow extends Expiring {
 // profile is chosen at approval and decides which backends the grant can reach.
 interface Code extends Flow { generation: string; profile: string }
 // tag: the chat product, from the callback this grant was issued through (a client may register several).
-interface Family extends Expiring { client: string; generation: string; revoked: boolean; resource: string; scope: string; profile: string; tag?: string }
+interface Family extends Expiring {
+  client: string; generation: string; revoked: boolean; resource: string; scope: string; profile: string; tag?: string;
+  /** The family's last possible moment (approval + LIFETIME_MS); absent on grants made before it existed. */
+  ends?: number;
+}
 interface Token extends Expiring { family: string; used?: boolean }
 // This small storage surface also allows deterministic, listener-free tests.
 export interface OAuthTransaction {
@@ -365,7 +371,7 @@ export class OAuthState {
           code.challenge !== pkce || code.generation !== generation || code.resource !== resource) return false;
         await store.delete(`code:${incomingKey}`);
         id = familyId;
-        family = { client: clientId, generation, revoked: false, resource, scope: SCOPE, profile: code.profile, tag: clientTag(code.redirect), expires: Date.now() + SESSION_MS };
+        family = { client: clientId, generation, revoked: false, resource, scope: SCOPE, profile: code.profile, tag: clientTag(code.redirect), expires: Date.now() + SESSION_MS, ends: Date.now() + LIFETIME_MS };
       } else {
         const old = await store.get<Token>(`refresh:${incomingKey}`);
         const value = old ? await store.get<Family>(`family:${old.family}`) : undefined;
@@ -376,11 +382,12 @@ export class OAuthState {
           return false;
         }
         id = old.family;
-        // Sliding: each refresh starts a new SESSION_MS, so a connector used at least once per period never
-        // has to be reconnected. Rotation, reuse detection and revocation still end the family.
-        family = { ...value, expires: Date.now() + SESSION_MS };
-        // The used token lives as long as the family, so a replay after its old deadline is still caught.
-        await store.put(`refresh:${incomingKey}`, { ...old, used: true, expires: family.expires });
+        // Sliding: each refresh starts a new SESSION_MS, up to the family's end, so a connector used at least
+        // once per period is reconnected once a year at most. Rotation, reuse detection and revocation still end it.
+        const ends = value.ends ?? Date.now() + LIFETIME_MS;
+        family = { ...value, ends, expires: Math.min(Date.now() + SESSION_MS, ends) };
+        // Every used token is kept until the family's end, so replaying any of them still revokes the family.
+        await store.put(`refresh:${incomingKey}`, { ...old, used: true, expires: ends });
       }
       await store.put(`family:${id}`, family);
       await store.put<Token>(`access:${accessKey}`, { family: id, expires: Math.min(Date.now() + ACCESS_SECONDS * 1000, family.expires) });

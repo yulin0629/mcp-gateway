@@ -502,3 +502,48 @@ test("replaying a refresh token after its old deadline still ends the slid sessi
     Date.now = now;
   }
 });
+
+test("replaying an earlier refresh token after later slides still ends the family", async () => {
+  const f = setup();
+  const { client, code } = await f.grant();
+  const first = await (await f.exchange(client, code)).json() as { refresh_token: string };
+  const day = 24 * 60 * 60 * 1000;
+  const refreshKey = `refresh:${await digest(first.refresh_token)}`;
+  const familyKey = `family:${(await f.storage.get<any>(refreshKey)).family}`;
+  await f.storage.put(familyKey, { ...await f.storage.get<any>(familyKey), expires: Date.now() + day });
+  await f.storage.put(refreshKey, { ...await f.storage.get<any>(refreshKey), expires: Date.now() + day });
+  const now = Date.now;
+  try {
+    // Someone holding the first token keeps the family alive: day 29, then day 58.
+    const second = await (await f.refresh(client, first.refresh_token)).json() as { refresh_token: string };
+    Date.now = () => now() + 29 * day;
+    const third = await (await f.refresh(client, second.refresh_token)).json() as { refresh_token: string };
+    Date.now = () => now() + 32 * day;
+    assert.equal((await f.refresh(client, first.refresh_token)).status, 400);
+    assert.equal((await f.refresh(client, third.refresh_token)).status, 400, "the first token's replay revokes the family");
+  } finally {
+    Date.now = now;
+  }
+});
+
+test("a grant ends a year after approval however often it refreshes", async () => {
+  const f = setup();
+  const { client, code } = await f.grant();
+  const tokens = await (await f.exchange(client, code)).json() as { refresh_token: string };
+  const day = 24 * 60 * 60 * 1000;
+  const refreshKey = `refresh:${await digest(tokens.refresh_token)}`;
+  const familyKey = `family:${(await f.storage.get<any>(refreshKey)).family}`;
+  const family = await f.storage.get<any>(familyKey);
+  assert.ok(family.ends > Date.now() + 364 * day && family.ends <= Date.now() + 365 * day, "approval sets the end one year out");
+  // Day 364: the refresh no longer adds 30 days.
+  await f.storage.put(familyKey, { ...family, ends: Date.now() + day });
+  const next = await (await f.refresh(client, tokens.refresh_token)).json() as { refresh_token: string };
+  assert.ok((await f.storage.get<any>(familyKey)).expires <= Date.now() + day);
+  const now = Date.now;
+  Date.now = () => now() + 2 * day;
+  try {
+    assert.equal((await f.refresh(client, next.refresh_token)).status, 400);
+  } finally {
+    Date.now = now;
+  }
+});
