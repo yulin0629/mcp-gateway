@@ -512,8 +512,9 @@ export class OAuthState {
     return views.sort((a, b) => Number(a.revoked) - Number(b.revoked) || (b.approvedAt ?? 0) - (a.approvedAt ?? 0));
   }
 
-  private updateGrant(id: GrantId, change: { label?: string; profile?: string }): Promise<Result<GrantView>> {
-    return this.storage.transaction(async (store) => {
+  private async updateGrant(id: GrantId, change: { label?: string; profile?: string }): Promise<Result<GrantView & { subscriptionsRemoved?: number }>> {
+    let profileChanged = false;
+    const result = await this.storage.transaction(async (store): Promise<Result<GrantView>> => {
       const family = await store.get<Family>(`family:${id}`);
       if (!live(family)) return fail("not_found", "grant: no such connector");
       const client = await store.get<Client>(`client:${family.client}`);
@@ -526,17 +527,34 @@ export class OAuthState {
         if (label) next.label = label; else delete next.label;
       }
       await store.put(`family:${id}`, next);
+      profileChanged = next.profile !== family.profile;
       return ok(this.grantView(id, next, client));
     });
+    return result.ok && profileChanged ? ok({ ...result.value, ...await this.dropSubscriptions(id) }) : result;
   }
 
-  private revokeGrant(id: GrantId): Promise<Result<{ revoked: GrantId }>> {
-    return this.storage.transaction(async (store) => {
+  private async revokeGrant(id: GrantId): Promise<Result<{ revoked: GrantId; subscriptionsRemoved?: number }>> {
+    const result = await this.storage.transaction(async (store): Promise<Result<{ revoked: GrantId }>> => {
       const family = await store.get<Family>(`family:${id}`);
       if (!live(family)) return fail("not_found", "grant: no such connector");
       if (!family.revoked) await store.put(`family:${id}`, { ...family, revoked: true });
       return ok({ revoked: id });
     });
+    // Also on a grant that is already revoked, so a second revoke retries a removal that failed.
+    return result.ok ? ok({ ...result.value, ...await this.dropSubscriptions(id) }) : result;
+  }
+
+  // EventHub polls a subscription with the profile stored on it and never looks at the grant again, so the
+  // grant's webhook subscriptions are deleted when it is revoked or its profile changes. The grant's own change
+  // is stored by then and stands if EventHub cannot be reached: the answer then carries no count, and the
+  // subscriptions run until they expire.
+  private async dropSubscriptions(id: GrantId): Promise<{ subscriptionsRemoved?: number }> {
+    try {
+      const removed = (await this.hub("/unsubscribe-grant", { principal: id }))?.removed;
+      return typeof removed === "number" ? { subscriptionsRemoved: removed } : {};
+    } catch {
+      return {};
+    }
   }
 
   private flowView(id: string, flow: Flow, client: Client): PendingFlowView {

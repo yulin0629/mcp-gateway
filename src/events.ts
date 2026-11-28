@@ -227,6 +227,14 @@ export class EventHub {
     if (path === "/unsubscribe") {
       return Response.json({ removed: await this.storage.delete(`sub:${String(body.id)}`) === true });
     }
+    // A grant that was revoked, or moved to another profile, from the admin dashboard: all it subscribed to goes.
+    if (path === "/unsubscribe-grant") {
+      let removed = 0;
+      for (const [key, sub] of await this.storage.list<Subscription>({ prefix: "sub:" })) {
+        if (sub.principal === body.principal && await this.storage.delete(key) === true) removed++;
+      }
+      return Response.json({ removed });
+    }
     // For the admin dashboard, which reads and deletes subscriptions here instead of keeping a copy.
     if (path === "/list") {
       const live = [...(await this.storage.list<Subscription>({ prefix: "sub:" })).values()].filter((sub) => sub.expires > Date.now());
@@ -288,9 +296,11 @@ export class EventHub {
     } };
   }
 
-  // debt: ceiling: the alarm trusts the stored profile and does not recheck the grant, so a revoked grant's
-  // subscriptions keep delivering until they expire (at most TTL_MS); upgrade: delete a family's subscriptions
-  // from the OAuth revoke path if grants are ever handed to someone else.
+  // debt: ceiling: the alarm trusts the stored profile and does not recheck the grant. The admin dashboard
+  // deletes a grant's subscriptions when it revokes the grant or changes its profile; a grant that ends another
+  // way (refresh token replay, a new OAUTH_GENERATION, /oauth/revoke, expiry) keeps delivering until its
+  // subscriptions expire (at most TTL_MS); upgrade: call /unsubscribe-grant from those paths too if grants are
+  // ever handed to someone else.
   async alarm(): Promise<void> {
     await loadRegistered(this.env);
     const now = Date.now();

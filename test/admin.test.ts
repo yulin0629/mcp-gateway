@@ -258,7 +258,7 @@ test("connectors: listed with product, times and expiry; label and profile chang
   }
   assert.equal((await (await f.verify(refreshed.access_token)).json() as Json).profile, "all");
 
-  assert.deepEqual(await f.value("revoke_connector", { grant: a.grant }), { revoked: a.grant });
+  assert.deepEqual(await f.value("revoke_connector", { grant: a.grant }), { revoked: a.grant, subscriptionsRemoved: 0 });
   assert.equal((await f.verify(refreshed.access_token)).status, 401);
   assert.equal((await f.value("list_connectors") as Json[])[0].revoked, true);
   assert.equal((await f.api("set_connector", { grant: a.grant, label: "too late" })).status, 409);
@@ -296,7 +296,7 @@ test("the page's form and the script's JSON are one operation: same change, same
   assert.equal((await f.value("list_connectors") as Json[]).find((g) => g.id === a.grant).profile, "work");
   // A script may also post a form body; without an Origin it is answered in JSON.
   const scripted = await f.send("/admin/api/revoke_connector", { method: "POST", headers: { ...OWNER, "Content-Type": "application/x-www-form-urlencoded" }, body: `grant=${b.grant}` });
-  assert.deepEqual(await scripted.json(), { ok: true, value: { revoked: b.grant } });
+  assert.deepEqual(await scripted.json(), { ok: true, value: { revoked: b.grant, subscriptionsRemoved: 0 } });
 });
 
 test("a flow started in another browser: the owner matches the pairing code in the dashboard, and only that browser collects the code", async () => {
@@ -552,4 +552,36 @@ test("two live flows that share a pairing code cannot be decided: the owner coul
   await f.storage.put(`flow:${other.flow}`, { ...await f.storage.get<Json>(`flow:${other.flow}`), expires: Date.now() - 1 });
   assert.equal((await f.value("approve_flow", { flow: mine.flow })).decision, "approved");
   assert.ok((await f.value("list_pending") as Json[]).every((flow) => flow.duplicatePairing === undefined));
+});
+
+test("revoking a connector or changing its profile removes its webhook subscriptions at once; a new label does not", async () => {
+  const f = setup();
+  const a = await f.connect("ChatGPT");
+  const b = await f.connect("Claude");
+  await f.hubStorage.put("sub:sub_a1", subscription("sub_a1", a.grant));
+  await f.hubStorage.put("sub:sub_a2", subscription("sub_a2", a.grant));
+  await f.hubStorage.put("sub:sub_b", subscription("sub_b", b.grant));
+  const ids = async () => (await f.value("list_subscriptions") as Json[]).map((s) => s.id).sort();
+
+  // Nothing about what the subscriptions may read changed: they stay.
+  assert.equal((await f.value("set_connector", { grant: a.grant, label: "Phone" })).subscriptionsRemoved, undefined);
+  assert.equal((await f.value("set_connector", { grant: a.grant, profile: "personal" })).subscriptionsRemoved, undefined, "the same profile again is not a change");
+  assert.deepEqual(await ids(), ["sub_a1", "sub_a2", "sub_b"]);
+
+  // A subscription polls with the profile it was made with, so a new profile ends the old ones.
+  const changed = await f.value("set_connector", { grant: a.grant, profile: "work" });
+  assert.deepEqual([changed.profile, changed.subscriptionsRemoved], ["work", 2]);
+  assert.deepEqual(await ids(), ["sub_b"]);
+
+  assert.deepEqual(await f.value("revoke_connector", { grant: b.grant }), { revoked: b.grant, subscriptionsRemoved: 1 });
+  assert.deepEqual(await ids(), []);
+
+  // EventHub out of reach: the grant still ends, and the answer does not claim a count.
+  const down = setup({ EVENT_HUB: { idFromName: () => "events", get: () => ({ fetch: async () => new Response("down", { status: 500 }) }) } });
+  const c = await down.connect("ChatGPT");
+  assert.deepEqual(await down.value("revoke_connector", { grant: c.grant }), { revoked: c.grant });
+  assert.equal((await down.verify(c.access_token)).status, 401);
+  const d = await down.connect("ChatGPT");
+  const moved = await down.value("set_connector", { grant: d.grant, profile: "work" });
+  assert.deepEqual([moved.profile, moved.subscriptionsRemoved], ["work", undefined]);
 });

@@ -17,7 +17,9 @@ for shell on the owner's machines (see below).
   backend tool with fixed arguments and fire when its result changes. Delivery by poll (stateless, the
   cursor is the result hash) or webhook (signed with Standard Webhooks, checked on a Durable Object alarm).
   The whole result is compared, so a tool whose output carries live counters (Reddit scores) fires on
-  almost every check. A revoked grant's webhook subscriptions run until they expire (at most 24 hours).
+  almost every check. Revoking a grant from the admin dashboard, or changing its profile there, deletes its
+  webhook subscriptions at once. A grant that ends another way (refresh token replay, a new `OAUTH_GENERATION`,
+  `/oauth/revoke`, expiry) leaves them running until they expire (at most 24 hours).
 - **A failing backend is skipped.** Its tool list is retried once a minute (6 s limit); the other
   backends keep working and `search_tools` reports it as unavailable.
 - **Both protocol eras.** MCP 2026-07-28 requests and the 2025-era `initialize` handshake on the same URL.
@@ -105,7 +107,9 @@ login only (the registration service token gets 403). One server-rendered page:
 | Event subscriptions | webhook subscriptions, read from `EventHub` | delete |
 
 "Last active" is the grant's last token refresh (about hourly for a client in use); no MCP request writes storage for
-it. A subscription keeps the profile it was made with when its connector's profile changes.
+it. A subscription polls with the profile it was made with, so revoking a connector or changing its profile here
+deletes that connector's subscriptions at once (`subscriptionsRemoved` in the JSON answer). A grant that ends another
+way leaves them until they expire.
 
 Every action is one entry in `src/admin/ops.ts`. The page's forms, the JSON API and the WebMCP tools are generated
 from that table, and every `/admin` path passes one gate first (`src/admin/route.ts`): the owner's Access JWT, no

@@ -80,8 +80,9 @@ export interface AdminContext {
   originTrial?: string;
   grants: {
     list(): Promise<GrantView[]>;
-    update(id: GrantId, change: { label?: string; profile?: string }): Promise<Result<GrantView>>;
-    revoke(id: GrantId): Promise<Result<{ revoked: GrantId }>>;
+    /** `subscriptionsRemoved`: the grant's webhook subscriptions deleted with the change, when EventHub answered. */
+    update(id: GrantId, change: { label?: string; profile?: string }): Promise<Result<GrantView & { subscriptionsRemoved?: number }>>;
+    revoke(id: GrantId): Promise<Result<{ revoked: GrantId; subscriptionsRemoved?: number }>>;
   };
   flows: {
     listPending(): Promise<PendingFlowView[]>;
