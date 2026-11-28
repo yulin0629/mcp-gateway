@@ -266,6 +266,11 @@ export class OAuthState {
       if (path === "/oauth/authorize" && request.method === "GET") return await this.begin(request);
       if (path === "/oauth/approve" && request.method === "GET") return await this.confirm(request);
       if (path === "/oauth/approve" && request.method === "POST") return await this.approve(request);
+      if (path === "/oauth/continue" && request.method === "GET") return await this.decided(request);
+      if (path === "/oauth/continue" && request.method === "POST") return await this.collect(request);
+      if (path === "/oauth/wait.js" && request.method === "GET") {
+        return new Response(WAIT_SCRIPT, { headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff" } });
+      }
       if (path === "/oauth/token" && request.method === "POST") return await this.token(request);
       if (path === "/oauth/revoke" && request.method === "POST") return await this.revoke(request);
       if (path === "/backends" || path.startsWith("/backends/")) return await this.backends(request, path);
@@ -320,12 +325,14 @@ export class OAuthState {
     const resource = params.get("resource")!;
     const id = random();
     const csrf = random();
+    const pairing = pairingCode();
     await this.storage.put<Flow>(`flow:${id}`, { client: clientId, redirect, state: params.get("state") ?? "", challenge,
-      csrf: await digest(csrf), resource, pairing: pairingCode(), expires: Date.now() + FLOW_MS });
-    // The approval itself is behind Cloudflare Access, so the link may pass through its login first.
+      csrf: await digest(csrf), resource, pairing, expires: Date.now() + FLOW_MS });
+    // The approval itself is behind Cloudflare Access, so the link may pass through its login first. A browser
+    // without that login waits here instead, while the owner approves in the dashboard of another browser.
     return page(`<h1>授權 MCP Gateway</h1><p>應用程式：${escape(client.name)}（${escape(new URL(redirect).origin)}）</p>
       <p>允許這個應用程式經閘道使用 MCP 工具。核准前要先用 Cloudflare Access 登入。</p>
-      <p><a href="/oauth/approve?flow=${id}">登入並核准</a></p>`, "form-action 'none'",
+      <p><a href="/oauth/approve?flow=${id}">登入並核准</a></p>${handoff(id, pairing)}`, handoffPolicy(redirect),
       `${COOKIE}${id}=${csrf}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600`);
   }
 
@@ -364,45 +371,77 @@ export class OAuthState {
     const id = params.get("flow") ?? "";
     const decision = params.get("decision") ?? "approve";
     if (decision !== "approve" && decision !== "deny") return error("invalid_request");
+    const answer = { denied: decision === "deny", profile: params.get("profile") };
     if (origin === null) {
-      const location = await this.finish(id, decision === "deny", null, params.get("profile"));
-      return location ? json({ redirect: location }) : error("invalid_request");
+      const outcome = await this.finish(id, answer, null);
+      return outcome && outcome !== "pending" ? json({ redirect: outcome.redirect }) : error("invalid_request");
     }
-    const csrf = request.headers.get("Cookie")?.split(";").map((part) => part.trim())
-      .find((part) => part.startsWith(`${COOKIE}${id}=`))?.split("=")[1] ?? "";
-    const location = await this.finish(id, decision === "deny", await digest(csrf), params.get("profile"));
-    if (!location) return error("invalid_request", 403);
-    return new Response(null, { status: 303, headers: { Location: location, "Cache-Control": "no-store",
-      "Referrer-Policy": "no-referrer", "Set-Cookie": `${COOKIE}${id}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0` } });
+    const outcome = await this.finish(id, answer, await digest(flowCookie(request, id)));
+    if (!outcome || outcome === "pending") return error("invalid_request", 403);
+    return toCallback(id, outcome.redirect);
   }
 
+  // GET /oauth/continue?flow=: whether the dashboard has decided, for the waiting page's script. Only for the
+  // browser that holds the flow's cookie, and it changes nothing.
+  private async decided(request: Request): Promise<Response> {
+    const id = new URL(request.url).searchParams.get("flow") ?? "";
+    const flow = await this.storage.get<Flow>(`flow:${id}`);
+    if (!live(flow) || flow.csrf !== await digest(flowCookie(request, id))) return error("invalid_request", 404);
+    return json({ decided: flow.approved !== undefined });
+  }
+
+  // POST /oauth/continue: the browser that started the flow collects what the dashboard decided. Not behind Access:
+  // that browser may have no Access login, which is why the owner decided elsewhere. The flow's cookie binds it,
+  // so the code goes to the browser that started the flow and to no other.
+  private async collect(request: Request): Promise<Response> {
+    if (request.headers.get("Origin") !== ISSUER) return error("invalid_request", 403);
+    if (!await this.limit(request, "continue", 120)) return error("slow_down", 429);
+    const params = await form(request);
+    if (!params) return error("invalid_request");
+    const id = params.get("flow") ?? "";
+    const outcome = await this.finish(id, null, await digest(flowCookie(request, id)));
+    if (outcome === "pending") {
+      const flow = await this.storage.get<Flow>(`flow:${id}`);
+      if (!live(flow)) return error("invalid_request", 403);
+      return page(`<h1>尚未核准</h1><p>管理頁還沒有核准這個連接。</p>${handoff(id, flow.pairing)}`, handoffPolicy(flow.redirect), undefined, 409);
+    }
+    if (!outcome) return error("invalid_request", 403);
+    return toCallback(id, outcome.redirect);
+  }
+
+  // The one place a flow ends and a code is issued: the consent form, the script, and the collection of a
+  // decision made in the dashboard all come here.
+  // answer null = use the decision the dashboard recorded on the flow; "pending" while there is none.
   // csrfHash null = a script approved the flow it started, so no browser cookie binds it.
   // profile null = the default of the flow's resource; a profile the resource does not carry refuses the approval.
-  private async finish(id: string, denied: boolean, csrfHash: string | null, chosen: string | null): Promise<string | undefined> {
+  private async finish(id: string, answer: { denied: boolean; profile: string | null } | null, csrfHash: string | null): Promise<{ redirect: string } | "pending" | undefined> {
     const generation = this.env.OAUTH_GENERATION!;
-    let profile = "";
     const code = random();
     const key = `code:${await digest(code)}`;
+    let denied = false;
     const flow = await this.storage.transaction(async (store) => {
       const value = await store.get<Flow>(`flow:${id}`);
       if (!live(value) || (csrfHash !== null && value.csrf !== csrfHash)) return undefined;
+      const recorded = value.approved;
+      // A recorded decision is collected only by the flow's browser, never by a script.
+      if (!answer && (!recorded || csrfHash === null)) return recorded ? undefined : "pending" as const;
       const resource = value.resource ?? RESOURCE; // flows from before /machines/mcp existed
-      const resolved = resolveProfile(resource, chosen);
-      if (!denied && !resolved) return undefined;
-      profile = resolved ?? "";
+      denied = answer ? answer.denied : "denied" in recorded!;
+      const profile = resolveProfile(resource, answer ? answer.profile : "profile" in recorded! ? recorded.profile : null);
+      if (!denied && !profile) return undefined;
       const client = await store.get<Client>(`client:${value.client}`);
       if (!live(client)) return undefined;
       if (!denied) await store.put(`client:${value.client}`, { ...client, expires: Number.MAX_SAFE_INTEGER });
       await store.delete(`flow:${id}`);
-      if (!denied) await store.put<Code>(key, { ...value, resource, generation, profile, expires: Date.now() + CODE_MS });
+      if (!denied) await store.put<Code>(key, { ...value, resource, generation, profile: profile!, expires: Date.now() + CODE_MS });
       return value;
     });
-    if (!flow) return undefined;
+    if (!flow || flow === "pending") return flow;
     const callback = new URL(flow.redirect);
     callback.searchParams.set(denied ? "error" : "code", denied ? "access_denied" : code);
     if (flow.state) callback.searchParams.set("state", flow.state);
     callback.searchParams.set("iss", ISSUER);
-    return callback.href;
+    return { redirect: callback.href };
   }
 
   // A server registers itself: PUT /backends/<id> with its URL and token, DELETE to remove it, GET /backends
@@ -663,6 +702,44 @@ export class OAuthState {
     return json({});
   }
 }
+
+function flowCookie(request: Request, id: string): string {
+  return request.headers.get("Cookie")?.split(";").map((part) => part.trim()).find((part) => part.startsWith(`${COOKIE}${id}=`))?.split("=")[1] ?? "";
+}
+// To the client's callback, and the flow's cookie is spent.
+function toCallback(id: string, location: string): Response {
+  return new Response(null, { status: 303, headers: { Location: location, "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer", "Set-Cookie": `${COOKIE}${id}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0` } });
+}
+// The part of the consent page for a browser that cannot pass Access: the pairing code the owner matches in the
+// dashboard, and the button that collects the decision. Without JavaScript the button is pressed by hand.
+function handoff(id: string, pairing: string | undefined): string {
+  const code = pairing ? `${pairing.slice(0, 3)} ${pairing.slice(3)}` : "";
+  return `<h2>在另一個瀏覽器核准</h2><p>配對碼：<strong>${code}</strong></p>
+      <p>這個瀏覽器無法登入時，在已登入的瀏覽器開啟閘道的管理頁（/admin），核准配對碼相同的那一筆，再回到這裡按「繼續」。</p>
+      <form method="post" action="/oauth/continue"><input type="hidden" name="flow" value="${escape(id)}"><button>繼續</button></form>
+      <p role="status"></p><script src="/oauth/wait.js" defer></script>`;
+}
+// Chromium applies form-action to the redirect after the POST, so the callback origin must be listed.
+function handoffPolicy(redirect: string): string {
+  return `form-action 'self' ${new URL(redirect).origin}; script-src 'self'; connect-src 'self'`;
+}
+// Asks every three seconds whether the dashboard has decided, then presses the button.
+const WAIT_SCRIPT = `(() => {
+  "use strict";
+  const form = document.querySelector('form[action="/oauth/continue"]');
+  const status = document.querySelector('[role="status"]');
+  if (!form || !status) return;
+  const flow = new FormData(form).get("flow");
+  status.textContent = "核准後這個頁面會自動繼續。";
+  const timer = setInterval(async () => {
+    let response;
+    try { response = await fetch("/oauth/continue?flow=" + encodeURIComponent(flow), { cache: "no-store" }); } catch { return; }
+    if (!response.ok) { clearInterval(timer); status.textContent = "授權已過期，回到應用程式重新連接。"; return; }
+    if ((await response.json()).decided) { clearInterval(timer); form.submit(); }
+  }, 3000);
+})();
+`;
 
 function page(body: string, formAction: string, cookie?: string, status = 200): Response {
   // same-origin, not no-referrer: under no-referrer a browser sends "Origin: null" with the form POST.
