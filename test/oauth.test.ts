@@ -429,3 +429,22 @@ test("the machines resource is a separate grant: only profile machines, never re
   await f.storage.put(`flow:${legacy.flow}`, flow);
   assert.equal((await f.exchange(client, await codeOf(await f.post("/oauth/approve", { flow: legacy.flow }, bearer)))).status, 200);
 });
+
+test("a refresh near the end of the 30-day session starts a new one", async () => {
+  const f = setup();
+  const { client, code } = await f.grant();
+  const tokens = await (await f.exchange(client, code)).json() as { refresh_token: string };
+  const day = 24 * 60 * 60 * 1000;
+  const refreshKey = `refresh:${await digest(tokens.refresh_token)}`;
+  const familyKey = `family:${(await f.storage.get<any>(refreshKey)).family}`;
+  // Day 29: one day left.
+  await f.storage.put(familyKey, { ...await f.storage.get<any>(familyKey), expires: Date.now() + day });
+  await f.storage.put(refreshKey, { ...await f.storage.get<any>(refreshKey), expires: Date.now() + day });
+  const next = await f.refresh(client, tokens.refresh_token);
+  assert.equal(next.status, 200);
+  const renewed = await next.json() as { access_token: string; refresh_token: string };
+  const family = await f.storage.get<any>(familyKey);
+  assert.ok(family.expires > Date.now() + 29 * day, "the session restarts at 30 days");
+  assert.ok((await f.storage.get<any>(`refresh:${await digest(renewed.refresh_token)}`)).expires > Date.now() + 29 * day);
+  assert.equal((await f.check(renewed.access_token)).status, 200);
+});

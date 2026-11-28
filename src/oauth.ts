@@ -369,7 +369,9 @@ export class OAuthState {
           return false;
         }
         id = old.family;
-        family = value;
+        // Sliding: each refresh starts a new SESSION_MS, so a connector used at least once per period never
+        // has to be reconnected. Rotation, reuse detection and revocation still end the family.
+        family = { ...value, expires: Date.now() + SESSION_MS };
         await store.put(`refresh:${incomingKey}`, { ...old, used: true });
       }
       await store.put(`family:${id}`, family);
