@@ -141,15 +141,28 @@ export class OAuthState {
 
   async alarm(): Promise<void> {
     let startAfter: string | undefined;
+    // A used refresh token is the replay marker of its family: it goes when the family has ended, not at its own expiry.
+    const ended = new Map<string, boolean>();
+    const expired = async (store: OAuthTransaction, key: string, value: Expiring): Promise<boolean> => {
+      const token = value as Token;
+      if (!key.startsWith("refresh:") || !token.used) return value.expires <= Date.now();
+      if (!ended.has(token.family)) {
+        const family = await store.get<Family>(`family:${token.family}`);
+        ended.set(token.family, !live(family) || family.revoked);
+      }
+      return ended.get(token.family)!;
+    };
     do {
       const records = await this.storage.list<Expiring>({ limit: 500, ...(startAfter ? { startAfter } : {}) });
       if (!records.size) break;
-      const expired = [...records].filter(([, value]) => typeof value === "object" && value !== null && value.expires <= Date.now()).map(([key]) => key);
-      if (expired.length) await this.storage.transaction(async (store) => {
+      const candidates: string[] = [];
+      for (const [key, value] of records) if (typeof value === "object" && value !== null && await expired(this.storage, key, value)) candidates.push(key);
+      if (candidates.length) await this.storage.transaction(async (store) => {
         let removedClients = 0;
-        for (const key of expired) {
+        ended.clear();
+        for (const key of candidates) {
           const current = await store.get<Expiring>(key);
-          if (current && current.expires <= Date.now()) {
+          if (current && await expired(store, key, current)) {
             await store.delete(key);
             if (key.startsWith("client:")) removedClients++;
           }
@@ -375,7 +388,8 @@ export class OAuthState {
       } else {
         const old = await store.get<Token>(`refresh:${incomingKey}`);
         const value = old ? await store.get<Family>(`family:${old.family}`) : undefined;
-        if (!live(old) || !live(value) || value.client !== clientId || value.generation !== generation || value.revoked || value.resource !== resource || value.scope !== SCOPE ||
+        // A used token's own expiry does not matter: while its family lives, presenting it is a replay.
+        if (!old || (!old.used && !live(old)) || !live(value) || value.client !== clientId || value.generation !== generation || value.revoked || value.resource !== resource || value.scope !== SCOPE ||
           !profilesFor(resource).includes(value.profile)) return false;
         if (old.used) {
           await store.put(`family:${old.family}`, { ...value, revoked: true });
@@ -387,7 +401,8 @@ export class OAuthState {
         // A grant made before `ends` existed expires SESSION_MS after its approval; its year counts from there.
         const ends = value.ends ?? value.expires - SESSION_MS + LIFETIME_MS;
         family = { ...value, ends, expires: Math.min(Date.now() + SESSION_MS, ends) };
-        // Every used token is kept until the family's end, so replaying any of them still revokes the family.
+        // The used token stays as a replay marker until cleanup finds its family ended. Its expiry is still set to
+        // the family's end, so a rollback to the version that went by that expiry keeps detecting replays.
         await store.put(`refresh:${incomingKey}`, { ...old, used: true, expires: ends });
       }
       await store.put(`family:${id}`, family);
