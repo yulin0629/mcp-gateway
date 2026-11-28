@@ -126,6 +126,8 @@ curl -s -b <Access session cookie jar> https://mcp-gateway.yulin0629.workers.dev
 
 A read operation is a `GET`, a write is a `POST`. The answer is `{"ok": true, "value": ...}`, or
 `{"ok": false, "error": "not_found" | "invalid" | "conflict", "message": "..."}` with status 404, 400 or 409.
+When `EventHub` does not answer, a subscription operation fails with `"unavailable"` and status 503, and the page shows
+that section as unreadable instead of empty.
 In JSON, `"label": ""` removes a label; in the page's form an empty field means "no change".
 
 WebMCP lets an AI agent in the owner's browser use the page. It needs Chromium 146 or later with

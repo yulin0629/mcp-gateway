@@ -12,6 +12,8 @@ export interface DashboardView {
   connectors: GrantView[];
   pending: PendingFlowView[];
   subscriptions: SubscriptionView[];
+  /** Sections whose listing could not be read. Their list above is empty, which must not be shown as "none". */
+  unavailable?: Section[];
   /** The row of each kind the page was opened for. */
   selected: Partial<Record<IdKind, string>>;
   /** The outcome of the form that was just posted; values: what a failed form sent, to fill it again. */
@@ -38,6 +40,7 @@ const FAILURES: Record<Failure["error"], string> = {
   not_found: "找不到指定的項目，可能已過期或已移除",
   invalid: "輸入的內容不正確",
   conflict: "目前的狀態不允許這個操作",
+  unavailable: "暫時無法使用，稍後再試",
 };
 
 function when(time: number | undefined, now: number): string {
@@ -176,6 +179,7 @@ function subscriptionRow(s: SubscriptionView, view: DashboardView): string[] {
 // cells are HTML; name is the row's plain-text name, for the accessible name of its link.
 interface Row { id: string; name: string; cells: string[] }
 function table(section: typeof SECTIONS[number], rows: Row[], view: DashboardView): string {
+  if (view.unavailable?.includes(section.id)) return `<p class="notice">無法讀取，稍後再試。</p>`;
   if (!rows.length) return `<p>${e(section.empty)}</p>`;
   const chosen = view.selected[section.kind];
   const body = rows.map(({ id, name, cells }) => {

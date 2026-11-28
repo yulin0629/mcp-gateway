@@ -67,7 +67,8 @@ export interface PendingFlowView {
 }
 export type SubscriptionView = Omit<SubscriptionInfo, "id" | "grant"> & { id: SubscriptionId; grant: GrantId };
 
-export type Failure = { ok: false; error: "not_found" | "invalid" | "conflict"; message: string };
+/** `unavailable` is not an operation's own answer: the dispatcher gives it when a store the operation needs threw. */
+export type Failure = { ok: false; error: "not_found" | "invalid" | "conflict" | "unavailable"; message: string };
 export type Result<T> = { ok: true; value: T } | Failure;
 export const ok = <T>(value: T): Result<T> => ({ ok: true, value });
 export const fail = (error: Failure["error"], message: string): Failure => ({ ok: false, error, message });

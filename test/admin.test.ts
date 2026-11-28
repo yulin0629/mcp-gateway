@@ -585,3 +585,26 @@ test("revoking a connector or changing its profile removes its webhook subscript
   const moved = await down.value("set_connector", { grant: d.grant, profile: "work" });
   assert.deepEqual([moved.profile, moved.subscriptionsRemoved], ["work", undefined]);
 });
+
+test("EventHub out of reach shows its section as unavailable, not as empty, and the rest of the dashboard keeps working", async () => {
+  const answering = (response: () => Response) => ({ idFromName: () => "events", get: () => ({ fetch: async () => response() }) });
+  const cases: [string, unknown][] = [["no binding", undefined], ["an error status", answering(() => new Response("down", { status: 500 }))],
+    ["an unreadable body", answering(() => new Response("<html>not JSON"))]];
+  for (const [name, EVENT_HUB] of cases) {
+    const { f, a } = await populated({ EVENT_HUB });
+    const { html } = await f.page();
+    const section = html.slice(html.indexOf('<section id="subscriptions"'));
+    assert.match(section, /無法讀取，稍後再試/, name);
+    assert.ok(!section.includes("目前沒有事件訂閱"), `${name}: unknown is not shown as none`);
+    assert.ok(html.includes("ChatGPT UK") && html.includes('id="op-set_connector"') && html.includes('id="op-register_server"'), `${name}: the other sections and forms are there`);
+
+    for (const [op, body] of [["list_subscriptions", undefined], ["delete_subscription", { subscription: "sub_live" }]] as const) {
+      const response = await f.api(op, body);
+      assert.ok(response.status >= 500, `${name}: ${op} answered ${response.status}`);
+      const failure = await response.json() as Json;
+      assert.deepEqual([failure.ok, failure.error], [false, "unavailable"], `${name}: ${op}`);
+    }
+    assert.equal((await f.value("list_connectors") as Json[]).length, 2, name);
+    assert.equal((await f.form("set_connector", { grant: a.grant, label: "Still works" })).status, 303, name);
+  }
+});

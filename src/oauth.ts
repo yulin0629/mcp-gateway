@@ -484,8 +484,12 @@ export class OAuthState {
       flows: { listPending: () => this.pendingFlows(), approve: (id, profile) => this.decide(id, { profile }), deny: (id) => this.decide(id, { denied: true }) },
       registry: { list: () => this.servers(), put: (id, registration) => this.putServer(id, registration), remove: (id) => this.removeServer(id) },
       hub: {
-        list: async () => ((await this.hub("/list", {}))?.subscriptions ?? []) as SubscriptionView[],
-        remove: async (id: SubscriptionId) => (await this.hub("/unsubscribe", { id }))?.removed === true ? ok({ removed: id }) : fail("not_found", "subscription: no such subscription"),
+        list: async () => {
+          const { subscriptions } = await this.hub("/list", {});
+          if (!Array.isArray(subscriptions)) throw new Error("EventHub: unreadable answer");
+          return subscriptions as SubscriptionView[];
+        },
+        remove: async (id: SubscriptionId) => (await this.hub("/unsubscribe", { id })).removed === true ? ok({ removed: id }) : fail("not_found", "subscription: no such subscription"),
       },
       probe: (id, options) => this.probe(id, options),
     };
@@ -550,7 +554,7 @@ export class OAuthState {
   // subscriptions run until they expire.
   private async dropSubscriptions(id: GrantId): Promise<{ subscriptionsRemoved?: number }> {
     try {
-      const removed = (await this.hub("/unsubscribe-grant", { principal: id }))?.removed;
+      const removed = (await this.hub("/unsubscribe-grant", { principal: id })).removed;
       return typeof removed === "number" ? { subscriptionsRemoved: removed } : {};
     } catch {
       return {};
@@ -661,11 +665,15 @@ export class OAuthState {
     }
   }
 
-  private async hub(path: string, body: unknown): Promise<Record<string, unknown> | undefined> {
+  // Throws when EventHub gives no usable answer, so that a caller cannot read "no answer" as "nothing there".
+  private async hub(path: string, body: unknown): Promise<Record<string, unknown>> {
     const namespace = this.env.EVENT_HUB;
-    if (!namespace) return undefined;
+    if (!namespace) throw new Error("EventHub: not bound");
     const response = await namespace.get(namespace.idFromName("events")).fetch(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) });
-    return await response.json() as Record<string, unknown>;
+    if (!response.ok) throw new Error(`EventHub: status ${response.status}`);
+    const answer: unknown = await response.json().catch(() => null);
+    if (!answer || typeof answer !== "object" || Array.isArray(answer)) throw new Error("EventHub: unreadable answer");
+    return answer as Record<string, unknown>;
   }
 
   private async token(request: Request): Promise<Response> {
