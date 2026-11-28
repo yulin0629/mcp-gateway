@@ -246,7 +246,8 @@ small { color: GrayText; }
 .visually-hidden { position: absolute; clip-path: inset(50%); overflow: hidden; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; white-space: nowrap; }
 :focus-visible { outline: 3px solid Highlight; outline-offset: 2px; }
 
-.table-wrapper { overflow: auto; max-inline-size: 100%; max-block-size: min(500px, 80vh); container-type: inline-size; border: 1px solid var(--line); }
+.table-wrapper { overflow: auto; max-inline-size: 100%; container-type: inline-size; border: 1px solid var(--line); }
+@media (width >= 40rem) { .table-wrapper { max-block-size: 80vh; } }
 table { border-collapse: separate; border-spacing: 0; inline-size: 100%; }
 caption { text-align: start; padding: 0.5rem; font-weight: 600; }
 th, td { padding: 0.5rem 0.75rem; text-align: start; vertical-align: top; border-block-end: 1px solid var(--soft); white-space: nowrap; }
@@ -254,14 +255,17 @@ td:has(> span[lang]), td:nth-last-child(2) { white-space: normal; min-inline-siz
 thead { position: sticky; inset-block-start: 0; z-index: 1; }
 thead th { background: var(--soft); }
 tbody th { position: sticky; inset-inline-start: 0; background: Canvas; font-weight: 600; }
+thead th:last-child, td:last-child { position: sticky; inset-inline-end: 0; }
+td:last-child { background: Canvas; }
 tr.selected > * { background: var(--soft); }
 tr.selected > th { border-inline-start: 0.25rem solid Highlight; }
 ${LABELS}
 @container (width < 600px) {
-  table, thead, tbody, tr, th, td { display: block; }
+  table, caption, thead, tbody, tr, th, td { display: block; }
   thead { display: none; }
   tr { margin-block-end: 1.5rem; border: 1px solid var(--line); }
   th, td { white-space: normal; }
+  td:last-child { position: static; }
   td:has(> span[lang]), td:nth-last-child(2) { min-inline-size: 0; }
   tbody th { inset-block-start: 0; z-index: 2; background: var(--soft); }
 ${CELL_LABELS}
