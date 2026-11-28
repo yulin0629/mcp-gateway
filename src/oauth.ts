@@ -379,7 +379,8 @@ export class OAuthState {
         // Sliding: each refresh starts a new SESSION_MS, so a connector used at least once per period never
         // has to be reconnected. Rotation, reuse detection and revocation still end the family.
         family = { ...value, expires: Date.now() + SESSION_MS };
-        await store.put(`refresh:${incomingKey}`, { ...old, used: true });
+        // The used token lives as long as the family, so a replay after its old deadline is still caught.
+        await store.put(`refresh:${incomingKey}`, { ...old, used: true, expires: family.expires });
       }
       await store.put(`family:${id}`, family);
       await store.put<Token>(`access:${accessKey}`, { family: id, expires: Math.min(Date.now() + ACCESS_SECONDS * 1000, family.expires) });

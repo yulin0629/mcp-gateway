@@ -481,3 +481,24 @@ test("a refresh near the end of the 30-day session starts a new one", async () =
   assert.ok((await f.storage.get<any>(`refresh:${await digest(renewed.refresh_token)}`)).expires > Date.now() + 29 * day);
   assert.equal((await f.check(renewed.access_token)).status, 200);
 });
+
+test("replaying a refresh token after its old deadline still ends the slid session", async () => {
+  const f = setup();
+  const { client, code } = await f.grant();
+  const tokens = await (await f.exchange(client, code)).json() as { refresh_token: string };
+  const day = 24 * 60 * 60 * 1000;
+  const refreshKey = `refresh:${await digest(tokens.refresh_token)}`;
+  const familyKey = `family:${(await f.storage.get<any>(refreshKey)).family}`;
+  await f.storage.put(familyKey, { ...await f.storage.get<any>(familyKey), expires: Date.now() + day });
+  await f.storage.put(refreshKey, { ...await f.storage.get<any>(refreshKey), expires: Date.now() + day });
+  // Someone redeems the token on day 29; the session slides to day 59.
+  const stolen = await (await f.refresh(client, tokens.refresh_token)).json() as { refresh_token: string };
+  const now = Date.now;
+  Date.now = () => now() + 2 * day; // day 31: past the old deadline, inside the slid session
+  try {
+    assert.equal((await f.refresh(client, tokens.refresh_token)).status, 400);
+    assert.equal((await f.refresh(client, stolen.refresh_token)).status, 400, "the replay revokes the family");
+  } finally {
+    Date.now = now;
+  }
+});
