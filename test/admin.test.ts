@@ -420,7 +420,7 @@ test("the page: every write operation is one form and one tool, generated from t
   const register = operations.find((op) => op.name === "register_server").inputSchema;
   assert.deepEqual(register.required, ["id", "url"]);
   assert.deepEqual(register.properties.profiles, { type: "array", items: { type: "string", enum: ["personal", "work", "machines"] }, uniqueItems: true,
-    description: register.properties.profiles.description });
+    default: ["personal"], description: register.properties.profiles.description });
   assert.equal(register.additionalProperties, false);
 
   // The script is one same-origin file; it compiles and names no operation.
@@ -467,4 +467,23 @@ test("no listing, page or failure shows a backend token, an OAuth token, a code,
   secrets.push("typed-token-not-echoed");
   for (const [index, body] of bodies.entries()) for (const secret of secrets) assert.ok(!body.includes(secret), `body ${index} shows ${secret.slice(0, 12)}…`);
   assert.equal(bodies.length, 12);
+});
+
+test("a form's group of checkboxes means exactly the checked set: an edit does not widen a server registered for no profile", async () => {
+  const f = setup();
+  // Reachable through "all" only.
+  assert.deepEqual((await f.value("register_server", { ...xmsg, profiles: [] })).profiles, []);
+  const edit = (await f.page("?server=xmsg")).html;
+  assert.ok(!/name="profiles" value="[a-z]+" checked/.test(edit), "no profile is checked for it");
+  // What the browser sends for that form: no profiles entry at all.
+  assert.equal((await f.form("register_server", { id: "xmsg", url: xmsg.url, title: "xmsg relay", watchable: "true" })).status, 303);
+  const stored = await f.storage.get<Json>("backend:xmsg");
+  assert.deepEqual([stored!.title, stored!.profiles], ["xmsg relay", []]);
+  const two = new URLSearchParams({ id: "xmsg", url: xmsg.url });
+  for (const profile of ["work", "machines"]) two.append("profiles", profile);
+  assert.equal((await f.form("register_server", two)).status, 303);
+  assert.deepEqual((await f.storage.get<Json>("backend:xmsg"))!.profiles, ["work", "machines"]);
+  // The default shows in the empty form, and JSON that leaves profiles out still gets it.
+  assert.match((await f.page()).html, /id="register_server-profiles-personal" name="profiles" value="personal" checked>/);
+  assert.deepEqual((await f.value("register_server", { id: "plain", url: "https://plain.example.test/mcp", token: "t" })).profiles, ["personal"]);
 });

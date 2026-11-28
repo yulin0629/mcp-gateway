@@ -1,7 +1,7 @@
 // The single list of admin operations. The dashboard's forms, the JSON API, the WebMCP metadata and the dispatch
 // are all generated from OPS, so an operation exists in every one of them or in none. An operation holds no state:
 // it calls the AdminContext, which OAuthState builds over the records it owns.
-import { PROFILES, validId } from "../backends.ts";
+import { DEFAULT_PROFILE, PROFILES, validId } from "../backends.ts";
 import type { SubscriptionInfo } from "../events.ts";
 
 // Identifiers are branded after validation at the boundary, so a grant id cannot be passed where a flow id is meant.
@@ -116,7 +116,9 @@ export type Field =
   // An existing row, chosen from a list. registered: only registered servers are offered.
   | FieldBase & { kind: IdKind; registered?: boolean }
   | FieldBase & { kind: "text" | "multiline" | "url" | "secret"; max: number; pattern?: string }
-  | FieldBase & { kind: "choice" | "choices"; choices: readonly string[] }
+  | FieldBase & { kind: "choice"; choices: readonly string[] }
+  // initial: the boxes checked in an empty form, and the value JSON gets when it leaves the field out.
+  | FieldBase & { kind: "choices"; choices: readonly string[]; initial?: readonly string[] }
   | FieldBase & { kind: "integer"; min: number; max: number }
   // initial: the state of the checkbox in an empty form.
   | FieldBase & { kind: "boolean"; initial?: boolean };
@@ -159,12 +161,13 @@ const ID_PATTERN: Record<IdKind, (value: string) => boolean> = {
 };
 const INVALID = Symbol("invalid");
 
-// The value a browser form sends for a field: an empty control and a missing one both mean "not given",
-// and a checkbox is false when it is not sent.
+// The value a browser form sends for a field: an empty control and a missing one both mean "not given".
+// Checkboxes are the exception, because a form always shows them: a single one is false when it is not sent, and
+// a group is exactly the checked set, the empty set included.
 function fromForm(params: URLSearchParams, field: Field): unknown {
   const all = params.getAll(field.name);
   if (field.kind === "boolean") return all.length > 0;
-  if (field.kind === "choices") return all.length ? all : undefined;
+  if (field.kind === "choices") return all;
   if (all.length > 1) return INVALID;
   if (all.length === 0 || all[0] === "") return undefined;
   return field.kind === "integer" ? (/^-?\d{1,15}$/.test(all[0]) ? Number(all[0]) : INVALID) : all[0];
@@ -222,7 +225,8 @@ export function inputSchema(operation: AdminOp): Record<string, unknown> {
       case "choice":
         properties[field.name] = { type: "string", enum: field.choices, ...described }; break;
       case "choices":
-        properties[field.name] = { type: "array", items: { type: "string", enum: field.choices }, uniqueItems: true, ...described }; break;
+        properties[field.name] = { type: "array", items: { type: "string", enum: field.choices }, uniqueItems: true,
+          ...(field.initial ? { default: field.initial } : {}), ...described }; break;
       case "integer":
         properties[field.name] = { type: "integer", minimum: field.min, maximum: field.max, ...described }; break;
       case "boolean":
@@ -268,7 +272,7 @@ export const OPS: readonly AdminOp[] = [
         description: "The Bearer token the gateway sends to the server. Leave out to keep the stored one; a changed URL needs it again." },
       { name: "title", kind: "text", max: 80, label: "名稱", description: "Display name; the id when left out." },
       { name: "summary", kind: "text", max: 300, label: "一行摘要", description: "One line saying what the server's tools do; it becomes the description of its skill." },
-      { name: "profiles", kind: "choices", choices: REGISTERED_PROFILES, label: "可使用的工具組",
+      { name: "profiles", kind: "choices", choices: REGISTERED_PROFILES, initial: [DEFAULT_PROFILE], label: "可使用的工具組",
         description: "The profiles whose connectors may reach the server; personal when left out." },
       { name: "notes", kind: "multiline", max: 1500, label: "技能備註", description: "Usage guidance written into the server's skill." },
       { name: "callTimeoutMs", kind: "integer", min: 1000, max: 95_000, label: "單次呼叫逾時（毫秒）", hint: "1000 到 95000；留空為 25000。",

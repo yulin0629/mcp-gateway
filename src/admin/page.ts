@@ -102,7 +102,8 @@ function control(op: AdminOp, field: Field, view: DashboardView, row: Record<str
         options.map((choice) => `<option value="${e(choice)}"${choice === chosen ? " selected" : ""}>${e(choice)}</option>`).join("")}</select>${hint}</div>`;
     }
     case "choices": {
-      const checked = Array.isArray(current) ? current : [];
+      // A row's own set, the empty one included; the default only in a form that starts from no row.
+      const checked = Array.isArray(current) ? current : row ? [] : field.initial ?? [];
       return `<fieldset${described}><legend>${e(field.label)}</legend>${field.choices.map((choice) =>
         `<span class="check"><input type="checkbox" id="${id}-${e(choice)}" name="${field.name}" value="${e(choice)}"${checked.includes(choice) ? " checked" : ""}><label for="${id}-${e(choice)}">${e(choice)}</label></span>`).join("")}${hint}</fieldset>`;
     }

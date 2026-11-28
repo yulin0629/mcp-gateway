@@ -59,14 +59,15 @@ export const CLIENT_SCRIPT = `(() => {
     }
   }
 
-  // A form's values as the JSON the operation takes, by the types in its schema. An empty control is left out.
+  // A form's values as the JSON the operation takes, by the types in its schema. An empty control is left out;
+  // a group of checkboxes is always sent, because it means exactly the checked set.
   function fromForm(form, schema) {
     const data = new FormData(form);
     const input = {};
     for (const [name, property] of Object.entries(schema.properties)) {
       const values = data.getAll(name).filter((value) => typeof value === "string" && value !== "");
       if (property.type === "boolean") input[name] = data.has(name);
-      else if (property.type === "array") { if (values.length) input[name] = values; }
+      else if (property.type === "array") input[name] = values;
       else if (values.length) input[name] = property.type === "integer" ? Number(values[0]) : values[0];
     }
     return input;
