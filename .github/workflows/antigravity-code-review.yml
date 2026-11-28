@@ -36,11 +36,13 @@ jobs:
         run: |
           set -euo pipefail
 
+          RAW_DIFF_FILE=$(mktemp)
           DIFF_FILE=$(mktemp)
           PAYLOAD_FILE=$(mktemp)
-          trap 'rm -f "$DIFF_FILE" "$PAYLOAD_FILE"' EXIT
+          trap 'rm -f "$RAW_DIFF_FILE" "$DIFF_FILE" "$PAYLOAD_FILE"' EXIT
 
-          gh pr diff "$PR_NUMBER" -R "$REPO" | head -c 180000 > "$DIFF_FILE"
+          gh pr diff "$PR_NUMBER" -R "$REPO" > "$RAW_DIFF_FILE"
+          head -c 180000 "$RAW_DIFF_FILE" > "$DIFF_FILE"
           if [ ! -s "$DIFF_FILE" ]; then
             echo "Empty diff, skipping review."
             exit 0
