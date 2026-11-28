@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { createServer } from "../src/mcp.ts";
-import { UpstreamError, resetListCache, rpc } from "../src/upstream.ts";
+import { setRegistered, visible } from "../src/backends.ts";
+import { UpstreamError, listTools, resetListCache, rpc } from "../src/upstream.ts";
 import { canonical, sign, validCallback, validSecret } from "../src/events.ts";
 
 const META = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} };
@@ -294,4 +295,40 @@ test("a tool call carries the grant's chat product to the backend, so agentmemor
     await response.text();
   }
   assert.deepEqual(seen, ["claude-web", null]);
+});
+
+test("a registered backend is listed for its profile and called with its own token", async (t) => {
+  resetListCache();
+  t.after(() => { setRegistered([]); resetListCache(); });
+  const state = { text: "v1", calls: [] as any[] };
+  backend(t, state);
+  setRegistered([{ id: "xmsg", title: "xmsg", summary: "Messages", url: "https://xmsg.example.test/mcp", token: "xmsg-token", profiles: ["machines"] }]);
+  const servers = async (profile: string) => payload(await client(profile)("tools/call", { name: "search_tools", arguments: {} })).servers.map((s: any) => s.server);
+  assert.ok((await servers("machines")).includes("xmsg"));
+  assert.ok((await servers("all")).includes("xmsg"));
+  assert.ok(!(await servers("personal")).includes("xmsg"));
+  const called = await client("machines")("tools/call", { name: "call_tool", arguments: { server: "xmsg", tool: "get_post", arguments: {} } });
+  assert.equal(called.result.content[0].text, "get_post:v1");
+  assert.equal(state.calls.find((c) => c.method === "tools/call")?.auth, "Bearer xmsg-token");
+});
+
+test("a registration replaced under the same id gets its own tool list; a stored id that became built in is dropped", async (t) => {
+  resetListCache();
+  t.after(() => { setRegistered([]); resetListCache(); });
+  // Each server marks the same tool differently; the gateway must not carry the first answer over to the second.
+  t.mock.method(globalThis, "fetch", async (input: Request) => {
+    const { id } = await input.json() as { id: number };
+    const readOnlyHint = new URL(input.url).host === "first.example.test";
+    return Response.json({ jsonrpc: "2.0", id, result: { tools: [{ name: "act", inputSchema: { type: "object" }, annotations: { readOnlyHint } }] } });
+  });
+  const entry = (url: string, token: string) => ({ id: "swap", title: "swap", summary: "", url, token, profiles: ["personal"] });
+  const hint = async () => (await listTools({}, visible("personal").find((b) => b.id === "swap")!))[0].annotations?.readOnlyHint;
+  setRegistered([entry("https://first.example.test/mcp", "one")]);
+  assert.equal(await hint(), true);
+  setRegistered([entry("https://second.example.test/mcp", "one")]);
+  assert.equal(await hint(), false);
+
+  setRegistered([{ ...entry("https://first.example.test/mcp", "one"), id: "fxtwitter" }]);
+  assert.equal(visible("all").filter((b) => b.id === "fxtwitter").length, 1);
+  assert.notEqual(visible("all").find((b) => b.id === "fxtwitter")?.url, "https://first.example.test/mcp");
 });

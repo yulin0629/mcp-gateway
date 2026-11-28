@@ -8,7 +8,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { visible } from "./backends.ts";
 import type { Principal } from "./oauth.ts";
-import { digest } from "./oauth.ts";
+import { digest, loadRegistered } from "./oauth.ts";
 import { callTool, configured, listTools } from "./upstream.ts";
 import type { UpstreamEnv } from "./upstream.ts";
 
@@ -263,6 +263,7 @@ export class EventHub {
   // subscriptions keep delivering until they expire (at most TTL_MS); upgrade: delete a family's subscriptions
   // from the OAuth revoke path if grants are ever handed to someone else.
   async alarm(): Promise<void> {
+    await loadRegistered(this.env);
     const now = Date.now();
     for (const [key, verified] of await this.storage.list<{ expires: number }>({ prefix: "verified:" })) {
       if (verified.expires <= now) await this.storage.delete(key);

@@ -1,6 +1,7 @@
-// Cloudflare Access guards /oauth/approve: only the owner gets through its login (email code), and Access adds
-// a signed JWT to every request it lets through. The Worker checks that JWT itself, so a request that reaches
-// the Worker without passing Access (a missing or edited Access app) is still refused.
+// Cloudflare Access guards /oauth/approve and /backends, and adds a signed JWT to every request it lets through.
+// The Worker checks that JWT itself, so a request that reaches the Worker without passing Access (a missing or
+// edited Access app) is still refused. Two kinds of caller get through: the owner, signed in with the email code
+// (the JWT carries an email), and a server holding the registration service token (common_name, no email).
 export interface AccessEnv {
   /** The Access team domain, e.g. "<team>.cloudflareaccess.com". */
   ACCESS_TEAM_DOMAIN?: string;
@@ -31,11 +32,14 @@ function bytes(part: string): Uint8Array {
   return Uint8Array.from(text, (c) => c.charCodeAt(0));
 }
 
-export async function accessVerified(request: Request, env: AccessEnv): Promise<boolean> {
+export type AccessCaller = "owner" | "service";
+
+/** Who passed Access, or null when the JWT is missing or does not verify. */
+export async function accessCaller(request: Request, env: AccessEnv): Promise<AccessCaller | null> {
   const token = request.headers.get("Cf-Access-Jwt-Assertion") ?? "";
-  if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD || token.length > 8192) return false;
+  if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD || token.length > 8192) return null;
   const parts = token.split(".");
-  if (parts.length !== 3) return false;
+  if (parts.length !== 3) return null;
   try {
     const header = JSON.parse(new TextDecoder().decode(bytes(parts[0])));
     const claims = JSON.parse(new TextDecoder().decode(bytes(parts[1])));
@@ -43,13 +47,17 @@ export async function accessVerified(request: Request, env: AccessEnv): Promise<
     const now = Date.now() / 1000;
     const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
     if (header.alg !== "RS256" || typeof header.kid !== "string" || claims.iss !== issuer || !audiences.includes(env.ACCESS_AUD) ||
-      typeof claims.exp !== "number" || claims.exp <= now || (typeof claims.nbf === "number" && claims.nbf > now + 60)) return false;
+      typeof claims.exp !== "number" || claims.exp <= now || (typeof claims.nbf === "number" && claims.nbf > now + 60)) return null;
+    const caller: AccessCaller | null = typeof claims.email === "string" && claims.email ? "owner"
+      : typeof claims.common_name === "string" && claims.common_name ? "service" : null;
+    if (!caller) return null;
     const jwk = await key(`${issuer}/cdn-cgi/access/certs`, header.kid);
-    if (!jwk?.n || !jwk.e) return false;
+    if (!jwk?.n || !jwk.e) return null;
     const publicKey = await crypto.subtle.importKey("jwk", { kty: "RSA", n: jwk.n, e: jwk.e, alg: "RS256", ext: true },
       { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
-    return await crypto.subtle.verify("RSASSA-PKCS1-v1_5", publicKey, bytes(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+    const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", publicKey, bytes(parts[2]), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
+    return valid ? caller : null;
   } catch {
-    return false;
+    return null;
   }
 }

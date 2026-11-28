@@ -30,7 +30,7 @@ for shell on the owner's machines (see below).
 |---|---|
 | `personal` (default) | fxtwitter, reddit, discord, threads, facebook, agentmemory |
 | `work` | azure-boards (company project data) |
-| `machines` | devspace-m2, devspace-m4, devspace-mbp, devspace-oracle (shell on the owner's machines); only on `/machines/mcp` |
+| `machines` | devspace-m2, devspace-m4, devspace-mbp, devspace-oracle (shell on the owner's machines) and servers registered with `"profiles": ["machines"]`; only on `/machines/mcp` |
 | `all` | every backend, the machines included |
 
 The profile is chosen when an authorization is approved and stays with that grant.
@@ -39,7 +39,7 @@ The four `devspace-*` backends are DevSpace on the owner's machines. They run sh
 owner's permissions, so a `machines` or `all` grant can run commands on all four machines. One connector per account is enough: approve it as `all`. The `all` connector also reads
 untrusted web text (Reddit, X, Threads, Facebook, Discord), so what stands between that text and a shell
 command is the client asking before each `call_write_tool` call (it is marked `destructiveHint: true`);
-do not let a client run it without asking. A connector that should have shell and nothing else uses
+do not let a client run it without asking. A connector that should act on the owner's machines and nothing else uses
 `/machines/mcp`: a grant there is always `machines`, and a grant on `/mcp` never is. The binding lives in `profilesFor()` in `src/oauth.ts` and `visible()` in
 `src/backends.ts`.
 
@@ -60,11 +60,28 @@ show_changes. Run it after a change to the gateway or to DevSpace, from the MacB
 of those ids as `server`. A backend is listed only when a request needs it, so a sleeping machine delays
 `search_tools` and the skills listing (up to 6 s, once a minute) but not a call to another backend.
 
-To add a backend: add an entry to `src/backends.ts`, give the backend a token the gateway can present,
-store it with `wrangler secret put <TOKEN_ENV>`, add a service binding in `wrangler.jsonc` if it is a
-Worker on the same account, and deploy. A host that should not appear in the source goes in a secret named
-by `urlEnv` instead of `url`. A backend whose token or URL secret is missing is reported as
-"not configured on the gateway" instead of failing the gateway.
+To add a backend, register it; nothing here changes and nothing is redeployed. A server registers itself
+when it starts, with the Access service token (scripts only, no `Origin`):
+
+```bash
+curl -s -X PUT https://mcp-gateway.yulin0629.workers.dev/backends/<id> \
+  -H "CF-Access-Client-Id: <service token id>" -H "CF-Access-Client-Secret: <service token secret>" \
+  -H 'Content-Type: application/json' \
+  -d '{"url": "https://<host>/mcp", "token": "<Bearer the gateway sends>", "title": "...", "summary": "one line",
+       "profiles": ["personal"], "notes": "guidance for its skill", "callTimeoutMs": 25000, "watchable": true}'
+```
+
+`url` and `token` are required; `profiles` defaults to `personal` (`all` reaches every backend anyway). The body
+is at most 8 KB: a token up to 2048 characters, `title` and `summary` one line each, `notes` up to 1500 characters. The
+same request again replaces the entry; `DELETE /backends/<id>` removes it (404 if it is not registered); `GET /backends` lists them without
+tokens. The owner's Access session cookie (`-b <cookie jar>`) works in place of the two headers. Whoever holds
+the service token can register, replace or remove a backend in any profile, so it stays on the owner's
+machines; it cannot approve a grant. Every isolate reloads the list within 30 s. Registered backends and
+their tokens live in the `OAuthState` Durable Object. A Worker on the same account is not reachable by its workers.dev URL from here
+(Cloudflare blocks it): give it a custom domain and register that, or add it to `src/backends.ts` with a
+service binding in `wrangler.jsonc`, a `wrangler secret put <TOKEN_ENV>` and a deploy. A built-in backend
+whose token or URL secret is missing is reported as "not configured on the gateway" instead of failing the
+gateway.
 
 A tool call through an OAuth grant carries the chat product behind it (`claude-web`, `chatgpt-web`, `grok-web`,
 `gemini-web`, from the callback the grant was issued through) in `X-AgentMemory-MCP-Client`; agentmemory adds it to the tags of a
@@ -83,10 +100,12 @@ Every client authenticates with an OAuth access token; there is no static token.
   callbacks in one registration, so a registration may carry up to 8). Refused registrations are logged
   (`wrangler tail`) to find a new client's callback. Client ID Metadata Documents are not advertised, because
   ChatGPT switches to them as soon as a server does and its fetch of the metadata has failed before.
-- Approving a flow: `/oauth/approve` sits behind a Cloudflare Access app (path `/oauth/approve` on the
-  gateway's hostname, a policy that lets only the owner in). The Worker also checks the JWT Access adds
+- Approving a flow: `/oauth/approve` sits behind a Cloudflare Access app (paths `/oauth/approve` and
+  `/backends` on the gateway's hostname; one policy lets the owner in by email code, another lets the
+  registration service token in). The Worker also checks the JWT Access adds
   (`Cf-Access-Jwt-Assertion`: signature from the team's certs, issuer, audience, expiry), so a request that did
-  not pass Access is refused. The consent page links to the approval page; after the Access login, pick a
+  not pass Access is refused, and it approves only for a JWT that carries the owner's login (an email), never for
+  the service token. The consent page links to the approval page; after the Access login, pick a
   profile there. Or script it with an Access session cookie, sending no `Origin`:
 
   ```bash

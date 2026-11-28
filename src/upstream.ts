@@ -23,18 +23,23 @@ function endpoint(env: UpstreamEnv, backend: Backend): string | undefined {
   return typeof url === "string" && url !== "" ? url : undefined;
 }
 
+function token(env: UpstreamEnv, backend: Backend): string | undefined {
+  const value = backend.token ?? (backend.tokenEnv ? env[backend.tokenEnv] : undefined);
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
 export function configured(env: UpstreamEnv, backend: Backend): boolean {
-  return typeof env[backend.tokenEnv] === "string" && env[backend.tokenEnv] !== "" && endpoint(env, backend) !== undefined;
+  return token(env, backend) !== undefined && endpoint(env, backend) !== undefined;
 }
 
 let nextId = 0;
 export async function rpc(env: UpstreamEnv, backend: Backend, method: string, params: Record<string, unknown>, name?: string, timeoutMs = TIMEOUT_MS, client?: string): Promise<Record<string, unknown>> {
-  const token = env[backend.tokenEnv];
+  const bearer = token(env, backend);
   const url = endpoint(env, backend);
-  if (typeof token !== "string" || !token || !url) throw new UpstreamError(`${backend.id} is not configured on the gateway`);
+  if (!bearer || !url) throw new UpstreamError(`${backend.id} is not configured on the gateway`);
   const id = ++nextId;
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${token}`,
+    Authorization: `Bearer ${bearer}`,
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
     "MCP-Protocol-Version": VERSION,
@@ -97,13 +102,15 @@ function parse(text: string, contentType: string): Record<string, unknown> | und
 // upgrade: move to KV with a purge route if stale lists become a problem.
 // Failures are cached too (shorter), so one hanging backend costs a request at most LIST_TIMEOUT_MS once a minute
 // instead of stalling every request.
-const lists = new Map<string, { expires: number; tools?: UpstreamTool[]; error?: string }>();
+// A registration replaced under the same id is another server: an entry made for a different endpoint or token
+// is not used, so the old server's readOnlyHint never decides what may be called on the new one.
+const lists = new Map<string, { expires: number; url?: string; token?: string; tools?: UpstreamTool[]; error?: string }>();
 /** Tests only: forget every cached tool list. */
 export function resetListCache(): void { lists.clear(); }
 
 export async function listTools(env: UpstreamEnv, backend: Backend): Promise<UpstreamTool[]> {
   const cached = lists.get(backend.id);
-  if (cached && cached.expires > Date.now()) {
+  if (cached && cached.expires > Date.now() && cached.url === backend.url && cached.token === backend.token) {
     if (cached.tools) return cached.tools;
     throw new UpstreamError(cached.error ?? `${backend.id} is unavailable`);
   }
@@ -121,10 +128,10 @@ export async function listTools(env: UpstreamEnv, backend: Backend): Promise<Ups
     }
   } catch (err) {
     const error = err instanceof Error ? err.message : `${backend.id} is unavailable`;
-    lists.set(backend.id, { expires: Date.now() + LIST_FAIL_TTL_MS, error });
+    lists.set(backend.id, { expires: Date.now() + LIST_FAIL_TTL_MS, url: backend.url, token: backend.token, error });
     throw err;
   }
-  lists.set(backend.id, { expires: Date.now() + LIST_TTL_MS, tools });
+  lists.set(backend.id, { expires: Date.now() + LIST_TTL_MS, url: backend.url, token: backend.token, tools });
   return tools;
 }
 

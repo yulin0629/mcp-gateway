@@ -1,4 +1,6 @@
-// The backends this gateway fronts. Adding a server = one entry here, one Worker secret, redeploy.
+// The backends this gateway fronts. A new server registers itself at runtime (PUT /backends/<id>, see
+// parseRegistration) and needs no change here. This list keeps the backends that need deploy-time config:
+// service bindings, which Cloudflare only accepts in wrangler.jsonc, and the ones registered before that existed.
 // The gateway's own tool list never changes, so no client has to be touched.
 
 export interface Backend {
@@ -13,7 +15,9 @@ export interface Backend {
   /** Service binding name (same Cloudflare account); workers.dev to workers.dev fetches are blocked otherwise. */
   binding?: string;
   /** Worker secret holding the backend's Bearer token. A backend without its secret is reported as not configured. */
-  tokenEnv: string;
+  tokenEnv?: string;
+  /** The Bearer token itself, for a registered backend (kept in the OAuthState Durable Object). */
+  token?: string;
   /** Profiles that may reach this backend. The "all" profile reaches every backend. */
   profiles: string[];
   /** Extra guidance written into the backend's skill. */
@@ -24,7 +28,7 @@ export interface Backend {
   watchable?: boolean;
 }
 
-// "machines" is DevSpace only, for a connector that should have shell and nothing else. "all" reaches every
+// "machines" is for what acts on the owner's machines: DevSpace (shell) and servers registered into it. "all" reaches every
 // backend, shell included: the owner's clients approve each call_write_tool call (destructiveHint true).
 export const PROFILES = ["personal", "work", "machines", "all"];
 export const DEFAULT_PROFILE = "personal";
@@ -127,7 +131,47 @@ export const BACKENDS: Backend[] = [
   },
 ];
 
+// Registered backends, as last loaded from storage by loadRegistered() in oauth.ts.
+let registered: Backend[] = [];
+// A stored id that has since become built in (a server moved into BACKENDS) is dropped: the built-in one wins.
+export function setRegistered(list: Backend[]): void { registered = list.filter((b) => !BACKENDS.some((builtin) => builtin.id === b.id)); }
+
 // "all" is every backend, the machines included, so one connector per account is enough.
 export function visible(profile: string): Backend[] {
-  return BACKENDS.filter((b) => profile === "all" || b.profiles.includes(profile));
+  return [...BACKENDS, ...registered].filter((b) => profile === "all" || b.profiles.includes(profile));
+}
+
+// The id is also the name of the backend's skill: lowercase words joined by single hyphens, at most 40 characters.
+export function validId(id: string): boolean { return id.length <= 40 && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(id); }
+// A registration body: url and token are required; profiles default to personal ("all" reaches every backend anyway).
+export function parseRegistration(id: string, body: unknown): Backend | string {
+  if (!validId(id)) return "id: lowercase letters and digits, single '-' between them, at most 40";
+  if (BACKENDS.some((b) => b.id === id)) return `id: "${id}" is built in`;
+  if (!body || typeof body !== "object" || Array.isArray(body)) return "body: a JSON object";
+  const b = body as Record<string, unknown>;
+  const str = (key: string, max: number) => b[key] === undefined || (typeof b[key] === "string" && (b[key] as string).length <= max);
+  // The title and summary become single lines of the backend's skill; a line break there could add headings to it.
+  const line = (key: string, max: number) => str(key, max) && !/[\x00-\x1f]/.test((b[key] as string | undefined) ?? "");
+  let url: URL;
+  try { url = new URL(typeof b.url === "string" && b.url.length <= 512 ? b.url : ""); } catch { return "url: an https URL"; }
+  if (url.protocol !== "https:" || url.username || url.password) return "url: an https URL without credentials";
+  // Printable ASCII without spaces: anything else cannot be sent in the Authorization header.
+  if (typeof b.token !== "string" || !/^[\x21-\x7e]{1,2048}$/.test(b.token)) return "token: the Bearer token the gateway sends";
+  // These limits keep the longest registration inside the 8 KB body limit.
+  if (!line("title", 80) || !line("summary", 300) || !str("notes", 1500)) return "title, summary: one line each (80, 300 characters); notes: 1500 characters";
+  const profiles = b.profiles === undefined ? [DEFAULT_PROFILE] : b.profiles;
+  if (!Array.isArray(profiles) || !profiles.every((p) => typeof p === "string" && PROFILES.includes(p) && p !== "all")) {
+    return `profiles: some of ${PROFILES.filter((p) => p !== "all").join(", ")}`;
+  }
+  if (b.callTimeoutMs !== undefined && !(Number.isInteger(b.callTimeoutMs) && (b.callTimeoutMs as number) >= 1000 && (b.callTimeoutMs as number) <= 95_000)) {
+    return "callTimeoutMs: 1000 to 95000";
+  }
+  if (b.watchable !== undefined && typeof b.watchable !== "boolean") return "watchable: true or false";
+  return {
+    id, title: (b.title as string | undefined) || id, summary: (b.summary as string | undefined) || `Tools of ${(b.title as string | undefined) || id}.`, url: url.href, token: b.token,
+    profiles: [...new Set(profiles as string[])],
+    ...(b.notes ? { notes: b.notes as string } : {}),
+    ...(b.callTimeoutMs ? { callTimeoutMs: b.callTimeoutMs as number } : {}),
+    ...(b.watchable !== undefined ? { watchable: b.watchable as boolean } : {}),
+  };
 }

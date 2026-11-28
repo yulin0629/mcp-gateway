@@ -1,6 +1,6 @@
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { createServer } from "./mcp.ts";
-import { authenticate, challenge, discovery, MACHINES_RESOURCE, oauthStub, RESOURCE } from "./oauth.ts";
+import { authenticate, challenge, discovery, loadRegistered, MACHINES_RESOURCE, oauthStub, RESOURCE } from "./oauth.ts";
 import type { UpstreamEnv } from "./upstream.ts";
 export { OAuthState } from "./oauth.ts";
 export { EventHub } from "./events.ts";
@@ -31,7 +31,8 @@ export default {
       const metadata = discovery(url.pathname);
       if (metadata) return metadata;
     }
-    if (["/oauth/register", "/oauth/authorize", "/oauth/approve", "/oauth/token", "/oauth/revoke"].includes(url.pathname)) {
+    if (["/oauth/register", "/oauth/authorize", "/oauth/approve", "/oauth/token", "/oauth/revoke", "/backends"].includes(url.pathname) ||
+      url.pathname.startsWith("/backends/")) {
       const stub = oauthStub(env);
       if (!stub) return new Response("OAuth storage unavailable", { status: 503 });
       return stub.fetch(request);
@@ -45,6 +46,7 @@ export default {
           status: 401, headers: withCors({ "Content-Type": "application/json", "WWW-Authenticate": challenge(resource) }),
         });
       }
+      await loadRegistered(env);
       // Both protocol eras on one endpoint: 2026-07-28 requests, and 2025-era initialize served statelessly.
       const handler = createMcpHandler(() => createServer(env as unknown as UpstreamEnv, principal), { legacy: "stateless" });
       const response = await handler.fetch(request);

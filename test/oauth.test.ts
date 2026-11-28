@@ -1,6 +1,7 @@
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { OAuthState, ISSUER, RESOURCE, MACHINES_RESOURCE, SCOPE, authenticate, discovery, digest, challenge } from "../src/oauth.ts";
+import { OAuthState, ISSUER, RESOURCE, MACHINES_RESOURCE, SCOPE, authenticate, discovery, digest, challenge, loadRegistered, resetRegistry } from "../src/oauth.ts";
+import { visible } from "../src/backends.ts";
 import type { OAuthStorage, OAuthTransaction } from "../src/oauth.ts";
 const authorized = async (request: Request, env: any) => (await authenticate(request, env)) !== null;
 
@@ -51,6 +52,8 @@ async function jwt(claims: Record<string, unknown> = {}, key = signing.privateKe
   return `${signed}.${Buffer.from(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(signed))).toString("base64url")}`;
 }
 const ACCESS = { "Cf-Access-Jwt-Assertion": await jwt() };
+// What Access sends for a service token: the token's client id, no email.
+const SERVICE = { "Cf-Access-Jwt-Assertion": await jwt({ email: undefined, common_name: "registrar.access" }) };
 
 function setup() {
   const storage = new MemoryStorage();
@@ -171,7 +174,9 @@ test("approval requires a valid Access JWT, then a same-origin POST with the CSR
   const { flow, cookie } = await f.begin(body.client_id);
   const now = Math.floor(Date.now() / 1000);
   for (const token of ["", "a.b.c", await jwt({ aud: ["another-app"] }), await jwt({ iss: "https://other-team.cloudflareaccess.com" }),
-    await jwt({ exp: now - 1 }), await jwt({ nbf: now + 600 }), await jwt({}, stranger.privateKey), await jwt({}, signing.privateKey, "unknown-kid")]) {
+    await jwt({ exp: now - 1 }), await jwt({ nbf: now + 600 }), await jwt({}, stranger.privateKey), await jwt({}, signing.privateKey, "unknown-kid"),
+    // A server's registration service token passes Access but never approves a grant.
+    SERVICE["Cf-Access-Jwt-Assertion"]]) {
     const access = token ? { "Cf-Access-Jwt-Assertion": token } : {};
     assert.equal((await f.confirm(flow, access)).status, 403);
     assert.equal((await f.approve(flow, cookie, {}, ISSUER, access)).status, 403);
@@ -461,6 +466,59 @@ test("the machines resource is a separate grant: only profile machines, never re
   const { resource: _, ...flow } = await f.storage.get<any>(`flow:${legacy.flow}`);
   await f.storage.put(`flow:${legacy.flow}`, flow);
   assert.equal((await f.exchange(client, await codeOf(await f.script(legacy.flow)))).status, 200);
+});
+
+test("a server registers itself behind Access, shows up for its profiles, and lists without its token", async (t) => {
+  const f = setup();
+  t.after(resetRegistry);
+  const put = (id: string, body: unknown, headers: Record<string, string> = ACCESS) =>
+    f.send(`/backends/${id}`, { method: "PUT", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+  const xmsg = { url: "https://xmsg.example.test/mcp", token: "xmsg-test-token", title: "xmsg", summary: "Messages", profiles: ["machines"] };
+  assert.equal((await put("xmsg", xmsg, {})).status, 403);
+  assert.equal((await put("xmsg", xmsg, { ...ACCESS, Origin: ISSUER })).status, 403);
+  // The id is also the skill's name, which allows no leading, trailing or doubled hyphen.
+  for (const [id, body] of [["Bad_Id", xmsg], ["xmsg-", xmsg], ["x--msg", xmsg], ["x".repeat(41), xmsg], ["fxtwitter", xmsg], ["xmsg", { ...xmsg, url: "http://xmsg.example.test/mcp" }],
+    ["xmsg", { ...xmsg, url: "https://user:pass@xmsg.example.test/mcp" }], ["xmsg", { ...xmsg, token: "" }],
+    ["xmsg", { ...xmsg, profiles: ["all"] }], ["xmsg", { ...xmsg, profiles: ["everything"] }], ["xmsg", { ...xmsg, callTimeoutMs: 120_000 }],
+    // null is not "left out", and a token that cannot go in a header would save an unusable backend.
+    ["xmsg", { ...xmsg, profiles: null }], ["xmsg", { ...xmsg, token: "line\nbreak" }], ["xmsg", { ...xmsg, token: "sp ace" }],
+    // The title and summary go into the skill text as single lines.
+    ["xmsg", { ...xmsg, title: "xmsg\n## Injected heading" }], ["xmsg", { ...xmsg, summary: "one\ntwo" }]] as const) {
+    assert.equal((await put(id, body)).status, 400, `${id} ${JSON.stringify(body)}`);
+  }
+  // The longest fields the limits allow still fit in one request.
+  assert.equal((await put("roomy", { ...xmsg, token: "t".repeat(2048), notes: "記".repeat(1500), summary: "摘".repeat(300), title: "題".repeat(80) })).status, 200);
+  assert.equal((await f.send("/backends/roomy", { method: "DELETE", headers: ACCESS })).status, 200);
+  const saved = await put("xmsg", xmsg);
+  assert.equal(saved.status, 200);
+  assert.deepEqual(await saved.json(), { registered: "xmsg", profiles: ["machines"] });
+  // A server registers with the registration service token; a JWT with neither email nor client id is refused.
+  assert.equal((await put("plain", { url: "https://plain.example.test/mcp", token: "t" }, { "Cf-Access-Jwt-Assertion": await jwt({ email: undefined }) })).status, 403);
+  assert.equal((await put("plain", { url: "https://plain.example.test/mcp", token: "t" }, SERVICE)).status, 200);
+
+  const listing = await f.send("/backends", { headers: ACCESS });
+  const text = await listing.text();
+  assert.ok(!text.includes("xmsg-test-token"));
+  assert.deepEqual((JSON.parse(text) as { id: string }[]).map((b) => b.id).sort(), ["plain", "xmsg"]);
+  assert.equal((await f.send("/backends")).status, 403);
+
+  const env = { ...f.env, OAUTH_STATE: { idFromName: () => "oauth", get: () => ({ fetch: (url: string, init?: RequestInit) => f.state.fetch(new Request(url, init)) }) } as any };
+  await loadRegistered(env);
+  const ids = (profile: string) => visible(profile).map((b) => b.id);
+  assert.ok(ids("machines").includes("xmsg") && ids("all").includes("xmsg") && !ids("personal").includes("xmsg"));
+  // Without profiles a registration is personal.
+  assert.ok(ids("personal").includes("plain") && !ids("work").includes("plain"));
+  // Its skill needs a description even when the registration gave no summary.
+  assert.ok(visible("personal").find((b) => b.id === "plain")?.summary);
+  assert.equal(visible("all").find((b) => b.id === "xmsg")?.token, "xmsg-test-token");
+
+  // Removing an id that is not registered says so; a typo must not look like a removal.
+  assert.equal((await f.send("/backends/xmgs", { method: "DELETE", headers: ACCESS })).status, 404);
+  assert.equal((await f.send(`/backends/${"x".repeat(3000)}`, { method: "DELETE", headers: ACCESS })).status, 404);
+  assert.equal((await f.send("/backends/xmsg", { method: "DELETE", headers: ACCESS })).status, 200);
+  resetRegistry();
+  await loadRegistered(env);
+  assert.ok(!ids("all").includes("xmsg") && ids("all").includes("plain"));
 });
 
 test("a refresh near the end of the 30-day session starts a new one", async () => {

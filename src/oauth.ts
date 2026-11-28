@@ -1,9 +1,9 @@
 // OAuth state is durable; the MCP transport itself remains stateless.
-import { PROFILES, DEFAULT_PROFILE } from "./backends.ts";
-import { accessVerified, type AccessEnv } from "./access.ts";
+import { PROFILES, DEFAULT_PROFILE, parseRegistration, setRegistered, validId, type Backend } from "./backends.ts";
+import { accessCaller, type AccessEnv } from "./access.ts";
 export const ISSUER = "https://mcp-gateway.yulin0629.workers.dev";
 export const RESOURCE = `${ISSUER}/mcp`;
-// A connector that should have shell on the owner's machines and nothing else uses this resource
+// A connector that should act on the owner's machines (shell, servers registered as machines) and nothing else uses this resource
 // (claude.ai refuses a second connector with the same URL). On the main resource, "all" also reaches the machines.
 export const MACHINES_RESOURCE = `${ISSUER}/machines/mcp`;
 const RESOURCES = [RESOURCE, MACHINES_RESOURCE];
@@ -123,6 +123,22 @@ export function challenge(resource = RESOURCE): string {
 export function oauthStub(env: AuthEnv): DurableObjectStub | undefined {
   return env.OAUTH_STATE?.get(env.OAUTH_STATE.idFromName("oauth"));
 }
+// debt: ceiling: each isolate keeps the registered backends for 30 s, so a registration reaches every isolate
+// within 30 s; upgrade: invalidate on write if that delay matters.
+const REGISTRY_MS = 30_000;
+let registryLoaded = 0;
+export async function loadRegistered(env: AuthEnv): Promise<void> {
+  if (Date.now() - registryLoaded < REGISTRY_MS) return;
+  const stub = oauthStub(env);
+  if (!stub) return;
+  try {
+    const response = await stub.fetch(`${ISSUER}/internal/backends`);
+    if (response.ok) { setRegistered(await response.json() as Backend[]); registryLoaded = Date.now(); }
+  } catch { /* keep the last list */ }
+}
+/** Tests only: load the registry again on the next request. */
+export function resetRegistry(): void { registryLoaded = 0; setRegistered([]); }
+
 export interface Principal { id: string; profile: string; client?: string }
 export async function authenticate(request: Request, env: AuthEnv, resource = RESOURCE): Promise<Principal | null> {
   const match = /^Bearer\s+(\S+)$/i.exec(request.headers.get("Authorization")?.trim() ?? "");
@@ -207,8 +223,11 @@ export class OAuthState {
       const client = family.tag ?? clientTag((await this.storage.get<Client>(`client:${family.client}`))?.redirects[0]);
       return json({ id: token.family, profile: family.profile, client } satisfies Principal);
     }
+    if (path === "/internal/backends" && request.method === "GET") {
+      return json([...(await this.storage.list<Backend>({ prefix: "backend:" })).values()]);
+    }
     // Bound all public payloads before parsing, including requests without Content-Length.
-    if (request.method === "POST") {
+    if (request.method === "POST" || request.method === "PUT") {
       const body = await limitedBody(request);
       if (body === null) return error("invalid_request", 413);
       request = new Request(request, { body });
@@ -221,6 +240,7 @@ export class OAuthState {
       if (path === "/oauth/approve" && request.method === "POST") return await this.approve(request);
       if (path === "/oauth/token" && request.method === "POST") return await this.token(request);
       if (path === "/oauth/revoke" && request.method === "POST") return await this.revoke(request);
+      if (path === "/backends" || path.startsWith("/backends/")) return await this.backends(request, path);
       return error("invalid_request", 404);
     } catch (err) {
       if (err instanceof SyntaxError || err instanceof TypeError) return error("invalid_request");
@@ -283,7 +303,7 @@ export class OAuthState {
 
   // GET /oauth/approve?flow=: the confirmation page, behind Access. It changes nothing.
   private async confirm(request: Request): Promise<Response> {
-    if (!await accessVerified(request, this.env)) return error("access_denied", 403);
+    if (await accessCaller(request, this.env) !== "owner") return error("access_denied", 403);
     const id = new URL(request.url).searchParams.get("flow") ?? "";
     const flow = await this.storage.get<Flow>(`flow:${id}`);
     const client = live(flow) ? await this.storage.get<Client>(`client:${flow.client}`) : undefined;
@@ -308,7 +328,7 @@ export class OAuthState {
   // the Access session cookie): the caller started the flow itself, and the answer is {"redirect": ...}.
   // Any other Origin is a cross-site form and is refused.
   private async approve(request: Request): Promise<Response> {
-    if (!await accessVerified(request, this.env)) return error("access_denied", 403);
+    if (await accessCaller(request, this.env) !== "owner") return error("access_denied", 403);
     const origin = request.headers.get("Origin");
     if (origin !== null && origin !== ISSUER) return error("invalid_request", 403);
     const params = await form(request);
@@ -354,6 +374,39 @@ export class OAuthState {
     if (flow.state) callback.searchParams.set("state", flow.state);
     callback.searchParams.set("iss", ISSUER);
     return callback.href;
+  }
+
+  // A server registers itself: PUT /backends/<id> with its URL and token, DELETE to remove it, GET /backends
+  // to list (without tokens). Behind the same Access app as /oauth/approve, and only for scripts (no Origin).
+  // The owner or a server with the registration service token; only the owner approves grants.
+  private async backends(request: Request, path: string): Promise<Response> {
+    if (!await accessCaller(request, this.env)) return error("access_denied", 403);
+    if (request.headers.get("Origin") !== null) return error("invalid_request", 403);
+    if (path === "/backends") {
+      if (request.method !== "GET") return error("invalid_request", 405);
+      const list = [...(await this.storage.list<Backend>({ prefix: "backend:" })).values()];
+      return json(list.map(({ token: _, ...backend }) => backend));
+    }
+    const id = path.slice("/backends/".length);
+    if (request.method === "DELETE") {
+      const removed = await this.storage.transaction(async (store) => {
+        if (!validId(id) || !await store.get(`backend:${id}`)) return false;
+        await store.delete(`backend:${id}`);
+        return true;
+      });
+      return removed ? json({ removed: id }) : error("not_found", 404);
+    }
+    if (request.method !== "PUT") return error("invalid_request", 405);
+    const backend = parseRegistration(id, JSON.parse(await request.text()));
+    if (typeof backend === "string") return json({ error: "invalid_request", error_description: backend }, 400);
+    // debt: ceiling: 50 registered backends; upgrade: raise it with a paged registry read.
+    const saved = await this.storage.transaction(async (store) => {
+      if (!await store.get(`backend:${id}`) && (await store.list({ prefix: "backend:" })).size >= 50) return false;
+      await store.put(`backend:${id}`, backend);
+      return true;
+    });
+    if (!saved) return error("temporarily_unavailable", 503);
+    return json({ registered: id, profiles: backend.profiles });
   }
 
   private async token(request: Request): Promise<Response> {
