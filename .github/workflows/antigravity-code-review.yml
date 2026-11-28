@@ -1,0 +1,87 @@
+name: Antigravity Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+concurrency:
+  group: antigravity-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  antigravity-review:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+      github.event.pull_request.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Run Antigravity Code Review via M4 endpoint
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AGY_REVIEW_TOKEN: ${{ secrets.AGY_REVIEW_TOKEN }}
+          AGY_REVIEW_URL: https://agy-review-m4.yician0629.com
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+
+          DIFF=$(gh pr diff "$PR_NUMBER" -R "$REPO")
+          if [ -z "$DIFF" ]; then
+            echo "Empty diff, skipping review."
+            exit 0
+          fi
+
+          PAYLOAD=$(jq -n \
+            --arg repo "$REPO" \
+            --argjson pr_number "$PR_NUMBER" \
+            --arg title "$PR_TITLE" \
+            --arg body "$PR_BODY" \
+            --arg base_ref "$BASE_REF" \
+            --arg head_ref "$HEAD_REF" \
+            --arg diff "$DIFF" \
+            '{repo: $repo, pr_number: $pr_number, title: $title, body: $body, base_ref: $base_ref, head_ref: $head_ref, diff: $diff}')
+
+          SUBMIT=$(curl -sS --fail-with-body \
+            -A "agy-review-ci/1.0" \
+            -H "Authorization: Bearer $AGY_REVIEW_TOKEN" \
+            -H "Content-Type: application/json" \
+            -X POST "$AGY_REVIEW_URL/review" \
+            --data-binary "$PAYLOAD")
+
+          JOB_ID=$(echo "$SUBMIT" | jq -r '.job_id')
+          echo "Submitted review job: $JOB_ID"
+
+          for i in $(seq 1 60); do
+            sleep 5
+            RES=$(curl -sS --fail-with-body \
+              -A "agy-review-ci/1.0" \
+              -H "Authorization: Bearer $AGY_REVIEW_TOKEN" \
+              "$AGY_REVIEW_URL/jobs/$JOB_ID")
+            STATUS=$(echo "$RES" | jq -r '.status')
+            echo "Poll #$i ($((i*5))s): status=$STATUS"
+            if [ "$STATUS" = "done" ]; then
+              REVIEW=$(echo "$RES" | jq -r '.review')
+              DUR=$(echo "$RES" | jq -r '.duration_seconds // "?"')
+              BODY=$(printf '## Antigravity Code Review\n\n%s\n\n<sub>Reviewed via M4 Antigravity CLI (`%ss`)</sub>\n' "$REVIEW" "$DUR")
+              gh pr comment "$PR_NUMBER" -R "$REPO" --body "$BODY"
+              echo "Posted review comment to PR #$PR_NUMBER"
+              exit 0
+            elif [ "$STATUS" = "error" ]; then
+              ERR=$(echo "$RES" | jq -r '.error // "unknown error"')
+              echo "::error::Antigravity review failed: $ERR"
+              exit 1
+            fi
+          done
+
+          echo "::error::Timed out waiting for Antigravity review job $JOB_ID"
+          exit 1
