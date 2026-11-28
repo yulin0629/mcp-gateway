@@ -44,7 +44,8 @@ export const CLIENT_SCRIPT = `(() => {
   const context = document.${WEBMCP.context};
   // Aborting unregisters every tool and removes every listener below.
   const registration = new AbortController();
-  addEventListener("pagehide", () => registration.abort(), { once: true });
+  // pagehide also fires when the page goes into the back/forward cache; a page restored from there keeps its tools.
+  addEventListener("pagehide", (event) => { if (!event.persisted) registration.abort(); });
 
   // { ok, value }. A failure is a value too ({ error }): an agent sees nothing of an exception's message.
   async function request(name, method, input, signal) {
@@ -87,9 +88,10 @@ export const CLIENT_SCRIPT = `(() => {
       event.preventDefault();
       const answer = request(operation.name, "POST", fromForm(form, operation.inputSchema));
       event.respondWith(answer.then((result) => result.value));
-      // The tables and the forms' choices are now stale. Reload after the agent has its answer: the timer fires
-      // once every promise reaction, the one that hands the value to the agent included, has run.
-      answer.then((result) => { if (result.ok) setTimeout(() => location.reload(), 0); });
+      // The tables and the forms' choices are now stale. Load the plain page (a reload would keep the query that
+      // selected a row which may be gone) after the agent has its answer: the timer fires once every promise
+      // reaction, the one that hands the value to the agent included, has run.
+      answer.then((result) => { if (result.ok) setTimeout(() => location.replace("/admin"), 0); });
     }, { signal: registration.signal });
 
     // Bring the form an agent starts to fill into view; the form that registers a server sits in a closed <details>.
