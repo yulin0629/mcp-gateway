@@ -1,6 +1,7 @@
 // OAuth state is durable; the MCP transport itself remains stateless.
 import { PROFILES, DEFAULT_PROFILE, parseRegistration, setRegistered, validId, type Backend } from "./backends.ts";
 import { accessCaller, type AccessEnv } from "./access.ts";
+import { limitedBody } from "./body.ts";
 export const ISSUER = "https://mcp-gateway.yulin0629.workers.dev";
 export const RESOURCE = `${ISSUER}/mcp`;
 // A connector that should act on the owner's machines (shell, servers registered as machines) and nothing else uses this resource
@@ -35,6 +36,12 @@ interface Family extends Expiring {
   client: string; generation: string; revoked: boolean; resource: string; scope: string; profile: string; tag?: string;
   /** The family's last possible moment (approval + LIFETIME_MS); absent on grants made before it existed. */
   ends?: number;
+  /** When the grant was approved (its code was exchanged); absent on grants made before it existed. */
+  created?: number;
+  /** The owner's name for the grant, e.g. to tell two accounts of one chat product apart. */
+  label?: string;
+  /** The last refresh. An active client refreshes about hourly, so this is "last active" without a write per MCP request. */
+  refreshed?: number;
 }
 interface Token extends Expiring { family: string; used?: boolean }
 // This small storage surface also allows deterministic, listener-free tests.
@@ -437,7 +444,7 @@ export class OAuthState {
           code.challenge !== pkce || code.generation !== generation || code.resource !== resource) return false;
         await store.delete(`code:${incomingKey}`);
         id = familyId;
-        family = { client: clientId, generation, revoked: false, resource, scope: SCOPE, profile: code.profile, tag: clientTag(code.redirect), expires: Date.now() + SESSION_MS, ends: Date.now() + LIFETIME_MS };
+        family = { client: clientId, generation, revoked: false, resource, scope: SCOPE, profile: code.profile, tag: clientTag(code.redirect), expires: Date.now() + SESSION_MS, ends: Date.now() + LIFETIME_MS, created: Date.now() };
       } else {
         const old = await store.get<Token>(`refresh:${incomingKey}`);
         const value = old ? await store.get<Family>(`family:${old.family}`) : undefined;
@@ -453,7 +460,7 @@ export class OAuthState {
         // once per period is reconnected once a year at most. Rotation, reuse detection and revocation still end it.
         // A grant made before `ends` existed expires SESSION_MS after its approval; its year counts from there.
         const ends = value.ends ?? value.expires - SESSION_MS + LIFETIME_MS;
-        family = { ...value, ends, expires: Math.min(Date.now() + SESSION_MS, ends) };
+        family = { ...value, ends, expires: Math.min(Date.now() + SESSION_MS, ends), refreshed: Date.now() };
         // The used token stays as a replay marker until cleanup finds its family ended. Its expiry is still set to
         // the family's end, so a rollback to the version that went by that expiry keeps detecting replays.
         await store.put(`refresh:${incomingKey}`, { ...old, used: true, expires: ends });
@@ -497,21 +504,3 @@ async function form(request: Request): Promise<URLSearchParams | null> {
   return params;
 }
 
-
-async function limitedBody(request: Request): Promise<string | null> {
-  const reader = request.body?.getReader();
-  if (!reader) return "";
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > 8192) { await reader.cancel(); return null; }
-    chunks.push(value);
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  return new TextDecoder().decode(bytes);
-}
