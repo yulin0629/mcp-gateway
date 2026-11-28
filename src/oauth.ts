@@ -4,6 +4,7 @@ import { accessCaller, type AccessEnv } from "./access.ts";
 import { limitedBody } from "./body.ts";
 import { configured, listTools, tokenConfigured, type UpstreamEnv } from "./upstream.ts";
 import { fail, ok } from "./admin/ops.ts";
+import { admin } from "./admin/route.ts";
 import type { AdminContext, BackendId, BackendStatus, FlowId, GrantId, GrantView, PendingFlowView, Result, ServerEntry, SubscriptionId, SubscriptionView } from "./admin/ops.ts";
 export const ISSUER = "https://mcp-gateway.yulin0629.workers.dev";
 export const RESOURCE = `${ISSUER}/mcp`;
@@ -254,6 +255,8 @@ export class OAuthState {
     if (path === "/internal/backends" && request.method === "GET") {
       return json([...(await this.storage.list<Backend>({ prefix: "backend:" })).values()]);
     }
+    // The admin dashboard checks its caller and bounds its own bodies (src/admin/route.ts).
+    if (path === "/admin" || path.startsWith("/admin/")) return admin(request, this.adminContext(), this.env);
     // Bound all public payloads before parsing, including requests without Content-Length.
     if (request.method === "POST" || request.method === "PUT") {
       const body = await limitedBody(request);
