@@ -1,5 +1,6 @@
 // OAuth state is durable; the MCP transport itself remains stateless.
 import { PROFILES, DEFAULT_PROFILE } from "./backends.ts";
+import { accessVerified, type AccessEnv } from "./access.ts";
 export const ISSUER = "https://mcp-gateway.yulin0629.workers.dev";
 export const RESOURCE = `${ISSUER}/mcp`;
 // A connector that should have shell on the owner's machines and nothing else uses this resource
@@ -42,7 +43,8 @@ export interface OAuthStorage extends OAuthTransaction {
   getAlarm(): Promise<number | null>;
   setAlarm(time: number): Promise<void>;
 }
-interface AuthEnv { MCP_BEARER_TOKEN: string; OAUTH_STATE?: DurableObjectNamespace }
+// OAUTH_GENERATION is stamped on every grant; a new value revokes every grant at once.
+interface AuthEnv extends AccessEnv { OAUTH_GENERATION?: string; OAUTH_STATE?: DurableObjectNamespace }
 
 function random(): string {
   return base64(crypto.getRandomValues(new Uint8Array(32)));
@@ -118,10 +120,8 @@ export function oauthStub(env: AuthEnv): DurableObjectStub | undefined {
 export interface Principal { id: string; profile: string; client?: string }
 export async function authenticate(request: Request, env: AuthEnv, resource = RESOURCE): Promise<Principal | null> {
   const match = /^Bearer\s+(\S+)$/i.exec(request.headers.get("Authorization")?.trim() ?? "");
-  // Credentials in query strings are deliberately rejected.
-  if (!match || match[1].length > 512 || !env.MCP_BEARER_TOKEN) return null;
-  // The static token is profile all on the main resource; it never opens the machines resource.
-  if (await equal(match[1], env.MCP_BEARER_TOKEN)) return resource === RESOURCE ? { id: "static", profile: "all" } : null;
+  // Credentials in query strings are deliberately rejected. Every credential is an OAuth access token.
+  if (!match || match[1].length > 512) return null;
   const stub = oauthStub(env);
   if (!stub) return null;
   const response = await stub.fetch(`${ISSUER}/internal/verify?resource=${encodeURIComponent(resource)}`, { method: "POST", body: match[1] });
@@ -173,7 +173,8 @@ export class OAuthState {
 
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
-    if (!this.env.MCP_BEARER_TOKEN) return error("temporarily_unavailable", 503);
+    const generation = this.env.OAUTH_GENERATION;
+    if (!generation) return error("temporarily_unavailable", 503);
     if (path === "/internal/verify" && request.method === "POST") {
       const resource = new URL(request.url).searchParams.get("resource") ?? RESOURCE;
       const key = `access:${await digest(await request.text())}`;
@@ -181,7 +182,7 @@ export class OAuthState {
       const family = token ? await this.storage.get<Family>(`family:${token.family}`) : undefined;
       const valid = live(token) && live(family) && !family.revoked && family.resource === resource && family.scope === SCOPE &&
         profilesFor(resource).includes(family.profile) &&
-        await equal(family.generation, await digest(this.env.MCP_BEARER_TOKEN));
+        await equal(family.generation, generation);
       if (!valid) return new Response(null, { status: 401 });
       // Families issued before tags were stored fall back to the first registered callback.
       const client = family.tag ?? clientTag((await this.storage.get<Client>(`client:${family.client}`))?.redirects[0]);
@@ -197,8 +198,8 @@ export class OAuthState {
     try {
       if (path === "/oauth/register" && request.method === "POST") return await this.register(request);
       if (path === "/oauth/authorize" && request.method === "GET") return await this.begin(request);
-      if (path === "/oauth/authorize" && request.method === "POST") return await this.approve(request);
-      if (path === "/oauth/approve" && request.method === "POST") return await this.approveByBearer(request);
+      if (path === "/oauth/approve" && request.method === "GET") return await this.confirm(request);
+      if (path === "/oauth/approve" && request.method === "POST") return await this.approve(request);
       if (path === "/oauth/token" && request.method === "POST") return await this.token(request);
       if (path === "/oauth/revoke" && request.method === "POST") return await this.revoke(request);
       return error("invalid_request", 404);
@@ -254,59 +255,64 @@ export class OAuthState {
     const csrf = random();
     await this.storage.put<Flow>(`flow:${id}`, { client: clientId, redirect, state: params.get("state") ?? "", challenge,
       csrf: await digest(csrf), resource, expires: Date.now() + FLOW_MS });
+    // The approval itself is behind Cloudflare Access, so the link may pass through its login first.
+    return page(`<h1>授權 MCP Gateway</h1><p>應用程式：${escape(client.name)}（${escape(new URL(redirect).origin)}）</p>
+      <p>允許這個應用程式經閘道使用 MCP 工具。核准前要先用 Cloudflare Access 登入。</p>
+      <p><a href="/oauth/approve?flow=${id}">登入並核准</a></p>`, "form-action 'none'",
+      `${COOKIE}${id}=${csrf}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600`);
+  }
+
+  // GET /oauth/approve?flow=: the confirmation page, behind Access. It changes nothing.
+  private async confirm(request: Request): Promise<Response> {
+    if (!await accessVerified(request, this.env)) return error("access_denied", 403);
+    const id = new URL(request.url).searchParams.get("flow") ?? "";
+    const flow = await this.storage.get<Flow>(`flow:${id}`);
+    const client = live(flow) ? await this.storage.get<Client>(`client:${flow.client}`) : undefined;
+    if (!live(flow) || !live(client)) {
+      return page("<h1>授權已過期</h1><p>回到應用程式重新連接。</p>", "form-action 'none'", undefined, 400);
+    }
+    const resource = flow.resource ?? RESOURCE;
     const options = profilesFor(resource).map((p) => `<option value="${p}"${p === defaultProfile(resource) ? " selected" : ""}>${p}</option>`).join("");
     const shell = resource === MACHINES_RESOURCE ? "<p><strong>這個連接器能在你的機器上讀寫檔案、執行指令。</strong></p>"
       : "<p><strong>選 all 時，這個連接器也能在你的機器上讀寫檔案、執行指令。</strong></p>";
-    return new Response(`<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>授權 MCP Gateway</title>
-      <h1>授權 MCP Gateway</h1><p>應用程式：${escape(client.name)}（${escape(new URL(redirect).origin)}）</p>
+    // Chromium applies form-action to the redirect after the POST, so the callback origin must be listed.
+    return page(`<h1>授權 MCP Gateway</h1><p>應用程式：${escape(client.name)}（${escape(new URL(flow.redirect).origin)}）</p>
       <p>允許這個應用程式經閘道使用所選工具組裡的 MCP 工具。</p>${shell}
-      <form method="post" action="/oauth/authorize"><input type="hidden" name="flow" value="${id}">
+      <form method="post" action="/oauth/approve"><input type="hidden" name="flow" value="${escape(id)}">
       <label>工具組 <select name="profile">${options}</select></label>
-      <label>Gateway Token <input type="password" name="password" required autocomplete="off"></label>
-      <button name="decision" value="approve">允許連接</button><button name="decision" value="deny" formnovalidate>取消</button></form></html>`, {
-      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
-        // Chromium applies form-action to the redirect after the POST, so the callback origin must be listed.
-        "Content-Security-Policy": `default-src 'none'; form-action 'self' ${new URL(redirect).origin}; frame-ancestors 'none'; base-uri 'none'`,
-        "X-Content-Type-Options": "nosniff",
-        "Set-Cookie": `${COOKIE}${id}=${csrf}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600` },
-    });
+      <button name="decision" value="approve">允許連接</button><button name="decision" value="deny">取消</button></form>`,
+      `form-action 'self' ${new URL(flow.redirect).origin}`);
   }
 
+  // POST /oauth/approve, behind Access. From the confirmation page (Origin is the gateway): the flow must
+  // belong to this browser (CSRF cookie) and the answer is a redirect. From a script (no Origin, e.g. curl with
+  // the Access session cookie): the caller started the flow itself, and the answer is {"redirect": ...}.
+  // Any other Origin is a cross-site form and is refused.
   private async approve(request: Request): Promise<Response> {
-    if (request.headers.get("Origin") !== ISSUER) return error("invalid_request", 403);
-    if (!await this.limit(request, "login", 10)) return error("slow_down", 429);
+    if (!await accessVerified(request, this.env)) return error("access_denied", 403);
+    const origin = request.headers.get("Origin");
+    if (origin !== null && origin !== ISSUER) return error("invalid_request", 403);
     const params = await form(request);
     if (!params) return error("invalid_request");
     const id = params.get("flow") ?? "";
+    const decision = params.get("decision") ?? "approve";
+    if (decision !== "approve" && decision !== "deny") return error("invalid_request");
+    if (origin === null) {
+      const location = await this.finish(id, decision === "deny", null, params.get("profile"));
+      return location ? json({ redirect: location }) : error("invalid_request");
+    }
     const csrf = request.headers.get("Cookie")?.split(";").map((part) => part.trim())
       .find((part) => part.startsWith(`${COOKIE}${id}=`))?.split("=")[1] ?? "";
-    const csrfHash = await digest(csrf);
-    const denied = params.get("decision") === "deny";
-    if (!denied && (params.get("decision") !== "approve" || !await equal(params.get("password") ?? "", this.env.MCP_BEARER_TOKEN))) {
-      return error("access_denied", 403);
-    }
-    const location = await this.finish(id, denied, csrfHash, params.get("profile"));
+    const location = await this.finish(id, decision === "deny", await digest(csrf), params.get("profile"));
     if (!location) return error("invalid_request", 403);
     return new Response(null, { status: 303, headers: { Location: location, "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer", "Set-Cookie": `${COOKIE}${id}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0` } });
   }
 
-  // Approval without the consent form: the caller proves the MCP credential in the Authorization
-  // header and then sends the browser to the returned callback URL. For scripted setup.
-  private async approveByBearer(request: Request): Promise<Response> {
-    if (!await this.limit(request, "login", 10)) return error("slow_down", 429);
-    const match = /^Bearer\s+(\S+)$/i.exec(request.headers.get("Authorization")?.trim() ?? "");
-    if (!match || !await equal(match[1], this.env.MCP_BEARER_TOKEN)) return error("access_denied", 403);
-    const params = await form(request);
-    const location = params ? await this.finish(params.get("flow") ?? "", false, null, params.get("profile")) : undefined;
-    if (!location) return error("invalid_request");
-    return json({ redirect: location });
-  }
-
-  // csrfHash null = the caller was authenticated by Bearer, so no browser cookie binds the flow.
+  // csrfHash null = a script approved the flow it started, so no browser cookie binds it.
   // profile null = the default of the flow's resource; a profile the resource does not carry refuses the approval.
   private async finish(id: string, denied: boolean, csrfHash: string | null, chosen: string | null): Promise<string | undefined> {
-    const generation = await digest(this.env.MCP_BEARER_TOKEN);
+    const generation = this.env.OAUTH_GENERATION!;
     let profile = "";
     const code = random();
     const key = `code:${await digest(code)}`;
@@ -343,7 +349,8 @@ export class OAuthState {
     if (params.has("scope") && params.get("scope") !== SCOPE) return error("invalid_scope");
     const access = random();
     const refresh = random();
-    const [accessKey, refreshKey, generation] = await Promise.all([digest(access), digest(refresh), digest(this.env.MCP_BEARER_TOKEN)]);
+    const [accessKey, refreshKey] = await Promise.all([digest(access), digest(refresh)]);
+    const generation = this.env.OAUTH_GENERATION!;
     const incomingKey = await digest(params.get(grant === "authorization_code" ? "code" : "refresh_token") ?? "");
     const verifier = params.get("code_verifier") ?? "";
     if (grant === "authorization_code" && !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) return error("invalid_grant");
@@ -393,6 +400,15 @@ export class OAuthState {
     });
     return json({});
   }
+}
+
+function page(body: string, formAction: string, cookie?: string, status = 200): Response {
+  // same-origin, not no-referrer: under no-referrer a browser sends "Origin: null" with the form POST.
+  const headers: Record<string, string> = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "same-origin",
+    "Content-Security-Policy": `default-src 'none'; ${formAction}; frame-ancestors 'none'; base-uri 'none'`, "X-Content-Type-Options": "nosniff" };
+  if (cookie) headers["Set-Cookie"] = cookie;
+  return new Response(`<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>授權 MCP Gateway</title>
+      ${body}</html>`, { status, headers });
 }
 
 async function form(request: Request): Promise<URLSearchParams | null> {

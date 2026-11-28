@@ -127,8 +127,7 @@ export const BACKENDS: Backend[] = [
   },
 ];
 
-// "all" is every backend, the machines included, so one connector per account is enough. That also covers
-// the static token and every grant approved as "all".
+// "all" is every backend, the machines included, so one connector per account is enough.
 export function visible(profile: string): Backend[] {
   return BACKENDS.filter((b) => profile === "all" || b.profiles.includes(profile));
 }

@@ -14,11 +14,11 @@ It checks two things:
 Known, accepted differences are listed in KNOWN and printed, not failed.
 Exit 0 = every machine matches; 1 = a difference; 2 = could not run.
 
-Run from a machine that holds ~/.zsh/secrets-mcp-gateway.zsh (the MacBook Pro):
+Run from the MacBook Pro (SSH to the others; cf-access-login for the Cloudflare Access session that approves the grant):
   python3 -I scripts/devspace-parity.py            # all four
   python3 -I scripts/devspace-parity.py m2 oracle  # some
 """
-import base64, hashlib, json, re, secrets, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import base64, hashlib, json, os, re, secrets, subprocess, sys, urllib.error, urllib.parse, urllib.request
 
 GATEWAY = "https://mcp-gateway.yulin0629.workers.dev"
 RESOURCE = GATEWAY + "/machines/mcp"
@@ -86,9 +86,9 @@ def sse(text):
 class Gateway:
     """One OAuth grant on /machines/mcp for the whole run."""
     def __init__(self):
-        master = subprocess.run(["zsh", "-c", "source ~/.zsh/secrets-mcp-gateway.zsh; printf %s \"$MCP_GATEWAY_BEARER_TOKEN\""],
-                                capture_output=True, text=True).stdout
-        if not master: raise SystemExit("no MCP_GATEWAY_BEARER_TOKEN")
+        # /oauth/approve is behind Cloudflare Access: sign in with the email code, keep the session in a curl jar.
+        login = subprocess.run([os.path.expanduser("~/.local/bin/cf-access-login"), GATEWAY + "/oauth/approve"], capture_output=True, text=True)
+        if login.returncode != 0: raise SystemExit("Access login failed: " + login.stderr.strip()[-200:])
         form = {"Content-Type": "application/x-www-form-urlencoded"}
         _, b = http(GATEWAY + "/oauth/register", json.dumps({"client_name": "devspace parity", "redirect_uris": [CALLBACK],
                     "token_endpoint_auth_method": "none"}).encode(), {"Content-Type": "application/json"})
@@ -97,9 +97,11 @@ class Gateway:
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         _, page = http(GATEWAY + "/oauth/authorize?" + urllib.parse.urlencode({"response_type": "code", "client_id": self.client,
                        "redirect_uri": CALLBACK, "code_challenge": challenge, "code_challenge_method": "S256", "scope": "mcp", "resource": RESOURCE}))
-        flow = re.search(r'name="flow" value="([^"]+)"', page).group(1)
-        status, b = http(GATEWAY + "/oauth/approve", urllib.parse.urlencode({"flow": flow}).encode(), {"Authorization": "Bearer " + master, **form})
-        if status != 200: raise SystemExit(f"approval refused: {status} {b[:100]}")
+        flow = re.search(r'/oauth/approve\?flow=([^"]+)"', page).group(1)
+        r = subprocess.run(["curl", "-s", "-m", "30", "-b", login.stdout.strip(), "-w", "\n%{http_code}", "--data-urlencode", f"flow={flow}",
+                            GATEWAY + "/oauth/approve"], capture_output=True, text=True)
+        b, _, status = r.stdout.rpartition("\n")
+        if status != "200": raise SystemExit(f"approval refused: {status} {b[:100]}")
         code = urllib.parse.parse_qs(urllib.parse.urlparse(json.loads(b)["redirect"]).query)["code"][0]
         _, b = http(GATEWAY + "/oauth/token", urllib.parse.urlencode({"grant_type": "authorization_code", "code": code, "redirect_uri": CALLBACK,
                     "client_id": self.client, "code_verifier": verifier, "resource": RESOURCE}).encode(), form)
