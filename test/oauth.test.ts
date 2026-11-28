@@ -52,6 +52,8 @@ async function jwt(claims: Record<string, unknown> = {}, key = signing.privateKe
   return `${signed}.${Buffer.from(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(signed))).toString("base64url")}`;
 }
 const ACCESS = { "Cf-Access-Jwt-Assertion": await jwt() };
+// What Access sends for a service token: the token's client id, no email.
+const SERVICE = { "Cf-Access-Jwt-Assertion": await jwt({ email: undefined, common_name: "registrar.access" }) };
 
 function setup() {
   const storage = new MemoryStorage();
@@ -172,7 +174,9 @@ test("approval requires a valid Access JWT, then a same-origin POST with the CSR
   const { flow, cookie } = await f.begin(body.client_id);
   const now = Math.floor(Date.now() / 1000);
   for (const token of ["", "a.b.c", await jwt({ aud: ["another-app"] }), await jwt({ iss: "https://other-team.cloudflareaccess.com" }),
-    await jwt({ exp: now - 1 }), await jwt({ nbf: now + 600 }), await jwt({}, stranger.privateKey), await jwt({}, signing.privateKey, "unknown-kid")]) {
+    await jwt({ exp: now - 1 }), await jwt({ nbf: now + 600 }), await jwt({}, stranger.privateKey), await jwt({}, signing.privateKey, "unknown-kid"),
+    // A server's registration service token passes Access but never approves a grant.
+    SERVICE["Cf-Access-Jwt-Assertion"]]) {
     const access = token ? { "Cf-Access-Jwt-Assertion": token } : {};
     assert.equal((await f.confirm(flow, access)).status, 403);
     assert.equal((await f.approve(flow, cookie, {}, ISSUER, access)).status, 403);
@@ -480,7 +484,9 @@ test("a server registers itself behind Access, shows up for its profiles, and li
   const saved = await put("xmsg", xmsg);
   assert.equal(saved.status, 200);
   assert.deepEqual(await saved.json(), { registered: "xmsg", profiles: ["machines"] });
-  assert.equal((await put("plain", { url: "https://plain.example.test/mcp", token: "t" })).status, 200);
+  // A server registers with the registration service token; a JWT with neither email nor client id is refused.
+  assert.equal((await put("plain", { url: "https://plain.example.test/mcp", token: "t" }, { "Cf-Access-Jwt-Assertion": await jwt({ email: undefined }) })).status, 403);
+  assert.equal((await put("plain", { url: "https://plain.example.test/mcp", token: "t" }, SERVICE)).status, 200);
 
   const listing = await f.send("/backends", { headers: ACCESS });
   const text = await listing.text();

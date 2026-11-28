@@ -60,11 +60,12 @@ show_changes. Run it after a change to the gateway or to DevSpace, from the MacB
 of those ids as `server`. A backend is listed only when a request needs it, so a sleeping machine delays
 `search_tools` and the skills listing (up to 6 s, once a minute) but not a call to another backend.
 
-To add a backend, register it; nothing here changes and nothing is redeployed. Send the request with a
-Cloudflare Access session (the same Access app as `/oauth/approve`; scripts only, no `Origin`):
+To add a backend, register it; nothing here changes and nothing is redeployed. A server registers itself
+when it starts, with the Access service token (scripts only, no `Origin`):
 
 ```bash
-curl -s -b <Access session cookie jar> -X PUT https://mcp-gateway.yulin0629.workers.dev/backends/<id> \
+curl -s -X PUT https://mcp-gateway.yulin0629.workers.dev/backends/<id> \
+  -H "CF-Access-Client-Id: $MCP_GATEWAY_REGISTRAR_ID" -H "CF-Access-Client-Secret: $MCP_GATEWAY_REGISTRAR_SECRET" \
   -H 'Content-Type: application/json' \
   -d '{"url": "https://<host>/mcp", "token": "<Bearer the gateway sends>", "title": "...", "summary": "one line",
        "profiles": ["personal"], "notes": "guidance for its skill", "callTimeoutMs": 25000, "watchable": true}'
@@ -72,8 +73,10 @@ curl -s -b <Access session cookie jar> -X PUT https://mcp-gateway.yulin0629.work
 
 `url` and `token` are required; `profiles` defaults to `personal` (`all` reaches every backend anyway). The
 same request again replaces the entry; `DELETE /backends/<id>` removes it; `GET /backends` lists them without
-tokens. Every isolate reloads the list within 30 s. Registered backends and their tokens live in the
-`OAuthState` Durable Object. A Worker on the same account is not reachable by its workers.dev URL from here
+tokens. The owner's Access session cookie (`-b <cookie jar>`) works in place of the two headers. Whoever holds
+the service token can register, replace or remove a backend in any profile, so it stays on the owner's
+machines; it cannot approve a grant. Every isolate reloads the list within 30 s. Registered backends and
+their tokens live in the `OAuthState` Durable Object. A Worker on the same account is not reachable by its workers.dev URL from here
 (Cloudflare blocks it): give it a custom domain and register that, or add it to `src/backends.ts` with a
 service binding in `wrangler.jsonc`, a `wrangler secret put <TOKEN_ENV>` and a deploy. A built-in backend
 whose token or URL secret is missing is reported as "not configured on the gateway" instead of failing the
@@ -97,9 +100,11 @@ Every client authenticates with an OAuth access token; there is no static token.
   (`wrangler tail`) to find a new client's callback. Client ID Metadata Documents are not advertised, because
   ChatGPT switches to them as soon as a server does and its fetch of the metadata has failed before.
 - Approving a flow: `/oauth/approve` sits behind a Cloudflare Access app (paths `/oauth/approve` and
-  `/backends` on the gateway's hostname, a policy that lets only the owner in). The Worker also checks the JWT Access adds
+  `/backends` on the gateway's hostname; one policy lets the owner in by email code, another lets the
+  registration service token in). The Worker also checks the JWT Access adds
   (`Cf-Access-Jwt-Assertion`: signature from the team's certs, issuer, audience, expiry), so a request that did
-  not pass Access is refused. The consent page links to the approval page; after the Access login, pick a
+  not pass Access is refused, and it approves only for a JWT that carries the owner's login (an email), never for
+  the service token. The consent page links to the approval page; after the Access login, pick a
   profile there. Or script it with an Access session cookie, sending no `Origin`:
 
   ```bash

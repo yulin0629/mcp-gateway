@@ -1,6 +1,6 @@
 // OAuth state is durable; the MCP transport itself remains stateless.
 import { PROFILES, DEFAULT_PROFILE, parseRegistration, setRegistered, type Backend } from "./backends.ts";
-import { accessVerified, type AccessEnv } from "./access.ts";
+import { accessCaller, type AccessEnv } from "./access.ts";
 export const ISSUER = "https://mcp-gateway.yulin0629.workers.dev";
 export const RESOURCE = `${ISSUER}/mcp`;
 // A connector that should have shell on the owner's machines and nothing else uses this resource
@@ -284,7 +284,7 @@ export class OAuthState {
 
   // GET /oauth/approve?flow=: the confirmation page, behind Access. It changes nothing.
   private async confirm(request: Request): Promise<Response> {
-    if (!await accessVerified(request, this.env)) return error("access_denied", 403);
+    if (await accessCaller(request, this.env) !== "owner") return error("access_denied", 403);
     const id = new URL(request.url).searchParams.get("flow") ?? "";
     const flow = await this.storage.get<Flow>(`flow:${id}`);
     const client = live(flow) ? await this.storage.get<Client>(`client:${flow.client}`) : undefined;
@@ -309,7 +309,7 @@ export class OAuthState {
   // the Access session cookie): the caller started the flow itself, and the answer is {"redirect": ...}.
   // Any other Origin is a cross-site form and is refused.
   private async approve(request: Request): Promise<Response> {
-    if (!await accessVerified(request, this.env)) return error("access_denied", 403);
+    if (await accessCaller(request, this.env) !== "owner") return error("access_denied", 403);
     const origin = request.headers.get("Origin");
     if (origin !== null && origin !== ISSUER) return error("invalid_request", 403);
     const params = await form(request);
@@ -359,8 +359,9 @@ export class OAuthState {
 
   // A server registers itself: PUT /backends/<id> with its URL and token, DELETE to remove it, GET /backends
   // to list (without tokens). Behind the same Access app as /oauth/approve, and only for scripts (no Origin).
+  // The owner or a server with the registration service token; only the owner approves grants.
   private async backends(request: Request, path: string): Promise<Response> {
-    if (!await accessVerified(request, this.env)) return error("access_denied", 403);
+    if (!await accessCaller(request, this.env)) return error("access_denied", 403);
     if (request.headers.get("Origin") !== null) return error("invalid_request", 403);
     if (path === "/backends") {
       if (request.method !== "GET") return error("invalid_request", 405);
