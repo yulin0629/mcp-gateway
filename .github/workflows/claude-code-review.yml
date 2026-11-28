@@ -35,7 +35,11 @@ jobs:
           plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
           plugins: 'code-review@claude-code-plugins'
           # --comment: without it the plugin reports to the log only and posts nothing on the PR.
-          prompt: '/code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment'
+          # The sentence after it: the plugin stops when Claude has commented before, so a later push got no review.
+          prompt: >-
+            /code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment
+            (Review commit ${{ github.event.pull_request.head.sha }}. A Claude comment made before this commit is
+            not a review of it: do not stop because of it, and review the pull request as it is now.)
 
       # The action hides Claude's output; its last message says what the review concluded or why it stopped.
       - name: Show the review result

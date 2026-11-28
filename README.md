@@ -65,7 +65,7 @@ when it starts, with the Access service token (scripts only, no `Origin`):
 
 ```bash
 curl -s -X PUT https://mcp-gateway.yulin0629.workers.dev/backends/<id> \
-  -H "CF-Access-Client-Id: $MCP_GATEWAY_REGISTRAR_ID" -H "CF-Access-Client-Secret: $MCP_GATEWAY_REGISTRAR_SECRET" \
+  -H "CF-Access-Client-Id: <service token id>" -H "CF-Access-Client-Secret: <service token secret>" \
   -H 'Content-Type: application/json' \
   -d '{"url": "https://<host>/mcp", "token": "<Bearer the gateway sends>", "title": "...", "summary": "one line",
        "profiles": ["personal"], "notes": "guidance for its skill", "callTimeoutMs": 25000, "watchable": true}'
@@ -115,6 +115,8 @@ Every client authenticates with an OAuth access token; there is no static token.
 
   The response is `{"redirect": "..."}`; send the browser there. A `/machines/mcp` flow needs no `profile`
   (it is always `machines`). A POST with any other `Origin` than the gateway is refused.
+- A grant lasts 30 days from its last refresh, and at most a year from approval. Refresh tokens rotate; replaying
+  a used one revokes the grant.
 - Every grant carries `OAUTH_GENERATION`; setting a new value revokes every grant at once.
 
 ## Secrets
