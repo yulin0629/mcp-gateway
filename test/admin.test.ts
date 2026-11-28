@@ -529,3 +529,27 @@ test("a pairing code is drawn evenly: a draw above the last whole million is thr
   assert.match((await f.begin(client)).html, /配對碼：<strong>123 456<\/strong>/);
   assert.equal(draws.length, 0);
 });
+
+test("two live flows that share a pairing code cannot be decided: the owner could not tell them apart", async () => {
+  const f = setup();
+  const client = await f.register("Claude");
+  const mine = await f.begin(client);
+  const other = await f.begin(client);
+  const code = (await f.storage.get<Json>(`flow:${mine.flow}`))!.pairing;
+  await f.storage.put(`flow:${other.flow}`, { ...await f.storage.get<Json>(`flow:${other.flow}`), pairing: code });
+  for (const [op, flow] of [["approve_flow", mine.flow], ["deny_flow", mine.flow], ["approve_flow", other.flow]]) {
+    const refused = await f.api(op, { flow });
+    assert.equal(refused.status, 409, op);
+    assert.equal((await refused.json() as Json).error, "conflict");
+  }
+  assert.equal((await f.storage.get<Json>(`flow:${mine.flow}`))!.approved, undefined);
+  assert.deepEqual((await f.value("list_pending") as Json[]).map((flow) => flow.duplicatePairing), [true, true]);
+  assert.equal(((await f.page()).html.match(/配對碼重複/g) ?? []).length, 2);
+
+  // A third flow with its own code is not affected, and once the twin is gone the code is unique again.
+  const third = await f.begin(client);
+  assert.equal((await f.api("approve_flow", { flow: third.flow })).status, 200);
+  await f.storage.put(`flow:${other.flow}`, { ...await f.storage.get<Json>(`flow:${other.flow}`), expires: Date.now() - 1 });
+  assert.equal((await f.value("approve_flow", { flow: mine.flow })).decision, "approved");
+  assert.ok((await f.value("list_pending") as Json[]).every((flow) => flow.duplicatePairing === undefined));
+});

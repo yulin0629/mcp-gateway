@@ -59,6 +59,8 @@ export interface PendingFlowView {
   defaultProfile: string;
   startedAt: number;
   expiresAt: number;
+  /** Another listed flow shows the same code, so neither can be decided: the connection has to be started again. */
+  duplicatePairing?: true;
   /** Set once the dashboard decided; the flow stays listed until its browser collects the result. */
   decision?: "approved" | "denied";
   profile?: string;

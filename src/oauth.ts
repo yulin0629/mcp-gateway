@@ -550,12 +550,19 @@ export class OAuthState {
   }
 
   // Anyone may start a flow (registration is open), so this list can hold requests the owner did not make.
+  // debt: ceiling: the first 200 stored flows in key order, expired ones included until the hourly cleanup, so a
+  // flood of authorize requests can push a real request off the list (it can still be approved from its own
+  // browser); upgrade: a global cap on live flows in begin().
   private async pendingFlows(): Promise<PendingFlowView[]> {
     const views: PendingFlowView[] = [];
-    for (const [key, flow] of await this.storage.list<Flow>({ prefix: "flow:" })) {
+    for (const [key, flow] of await this.storage.list<Flow>({ prefix: "flow:", limit: 200 })) {
       const client = live(flow) ? await this.storage.get<Client>(`client:${flow.client}`) : undefined;
       if (live(flow) && live(client)) views.push(this.flowView(key.slice("flow:".length), flow, client));
     }
+    // Two rows with one code cannot be told apart by the owner; decide() refuses them.
+    const codes = new Map<string, number>();
+    for (const view of views) codes.set(view.pairingCode, (codes.get(view.pairingCode) ?? 0) + 1);
+    for (const view of views) if (view.pairingCode && codes.get(view.pairingCode)! > 1) view.duplicatePairing = true;
     return views.sort((a, b) => b.startedAt - a.startedAt);
   }
 
@@ -566,6 +573,11 @@ export class OAuthState {
       const flow = await store.get<Flow>(`flow:${id}`);
       const client = live(flow) ? await store.get<Client>(`client:${flow.client}`) : undefined;
       if (!live(flow) || !live(client)) return fail("not_found", "flow: expired or already completed");
+      // Six random digits can repeat. The owner matches a request by its code alone, so a code that two live
+      // flows share identifies neither. Every stored flow is read here, not the listing's first 200.
+      for (const [key, other] of flow.pairing ? await store.list<Flow>({ prefix: "flow:" }) : []) {
+        if (key !== `flow:${id}` && live(other) && other.pairing === flow.pairing) return fail("conflict", "pairing code is not unique; start the connection again");
+      }
       const resource = flow.resource ?? RESOURCE;
       const profile = "denied" in decision ? undefined : resolveProfile(resource, decision.profile);
       if (!("denied" in decision) && !profile) return fail("invalid", `profile: this request's resource carries ${profilesFor(resource).join(", ")}`);

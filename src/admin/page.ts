@@ -158,7 +158,8 @@ function flowRow(f: PendingFlowView, now: number): string[] {
   return [
     `<strong>${e(pairing(f.pairingCode))}</strong>`,
     `${e(f.clientName)}${f.tag ? ` <small>${e(f.tag)}</small>` : ""}`, code(f.redirectOrigin), code(f.resource), when(f.startedAt, now), when(f.expiresAt, now),
-    f.decision === "approved" ? `已核准（${e(f.profile ?? "")}），等待原瀏覽器繼續` : f.decision === "denied" ? "已拒絕，等待原瀏覽器繼續" : "等待核准",
+    f.duplicatePairing ? "配對碼重複，無法核准；請回到應用程式重新發起連接"
+      : f.decision === "approved" ? `已核准（${e(f.profile ?? "")}），等待原瀏覽器繼續` : f.decision === "denied" ? "已拒絕，等待原瀏覽器繼續" : "等待核准",
   ];
 }
 function subscriptionRow(s: SubscriptionView, view: DashboardView): string[] {
