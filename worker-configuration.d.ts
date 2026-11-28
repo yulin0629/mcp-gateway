@@ -1,5 +1,7 @@
 interface Env {
-  MCP_BEARER_TOKEN: string;
+  OAUTH_GENERATION?: string;
+  ACCESS_TEAM_DOMAIN?: string;
+  ACCESS_AUD?: string;
   OAUTH_STATE: DurableObjectNamespace;
   EVENT_HUB: DurableObjectNamespace;
   FXTWITTER: Fetcher;
