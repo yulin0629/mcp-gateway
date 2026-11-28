@@ -172,12 +172,14 @@ function subscriptionRow(s: SubscriptionView, view: DashboardView): string[] {
   ];
 }
 
-function table(section: typeof SECTIONS[number], rows: { id: string; cells: string[] }[], view: DashboardView): string {
+// cells are HTML; name is the row's plain-text name, for the accessible name of its link.
+interface Row { id: string; name: string; cells: string[] }
+function table(section: typeof SECTIONS[number], rows: Row[], view: DashboardView): string {
   if (!rows.length) return `<p>${e(section.empty)}</p>`;
   const chosen = view.selected[section.kind];
-  const body = rows.map(({ id, cells }) => {
+  const body = rows.map(({ id, name, cells }) => {
     const pick = id === chosen ? `已選取 <a href="/admin#${section.id}">取消</a>`
-      : `<a href="/admin?${section.kind}=${encodeURIComponent(id)}#${section.id}-actions">選取<span class="visually-hidden">：${cells[0].replace(/<[^>]+>/g, "")}</span></a>`;
+      : `<a href="/admin?${section.kind}=${encodeURIComponent(id)}#${section.id}-actions">選取<span class="visually-hidden">：${e(name)}</span></a>`;
     return `<tr${id === chosen ? ` class="selected"` : ""}><th scope="row">${cells[0]}</th>${[...cells.slice(1), pick].map((cell) => `<td>${cell}</td>`).join("")}</tr>`;
   }).join("");
   return `<div class="table-wrapper" tabindex="0" role="region" aria-labelledby="${section.id}-caption"><table id="t-${section.id}">
@@ -187,11 +189,11 @@ function table(section: typeof SECTIONS[number], rows: { id: string; cells: stri
 }
 
 export function renderDashboard(view: DashboardView): string {
-  const rows: Record<Section, { id: string; cells: string[] }[]> = {
-    servers: view.servers.map((s) => ({ id: s.id, cells: serverRow(s) })),
-    connectors: view.connectors.map((g) => ({ id: g.id, cells: grantRow(g, view.now) })),
-    pending: view.pending.map((f) => ({ id: f.id, cells: flowRow(f, view.now) })),
-    subscriptions: view.subscriptions.map((s) => ({ id: s.id, cells: subscriptionRow(s, view) })),
+  const rows: Record<Section, Row[]> = {
+    servers: view.servers.map((s) => ({ id: s.id, name: `${s.title}（${s.id}）`, cells: serverRow(s) })),
+    connectors: view.connectors.map((g) => ({ id: g.id, name: `${g.label ?? g.clientName}（${short(g.id)}）`, cells: grantRow(g, view.now) })),
+    pending: view.pending.map((f) => ({ id: f.id, name: `${pairing(f.pairingCode)} ${f.clientName}`, cells: flowRow(f, view.now) })),
+    subscriptions: view.subscriptions.map((s) => ({ id: s.id, name: `${s.server}.${s.tool}（${short(s.id)}）`, cells: subscriptionRow(s, view) })),
   };
   const notice = !view.notice ? ""
     : view.notice.failure

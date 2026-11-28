@@ -487,3 +487,30 @@ test("a form's group of checkboxes means exactly the checked set: an edit does n
   assert.match((await f.page()).html, /id="register_server-profiles-personal" name="profiles" value="personal" checked>/);
   assert.deepEqual((await f.value("register_server", { id: "plain", url: "https://plain.example.test/mcp", token: "t" })).profiles, ["personal"]);
 });
+
+test("a form opened for a row offers only that row, and a row's link names it in plain text", async () => {
+  const { f, a, b, flow } = await populated();
+  const formOf = (html: string, op: string) => new RegExp(`<form id="op-${op}"[\\s\\S]*?</form>`).exec(html)?.[0] ?? "";
+  const plain = (await f.page()).html;
+  for (const op of ["set_connector", "revoke_connector"]) assert.ok(formOf(plain, op).includes(`value="${a.grant}"`) && formOf(plain, op).includes(`value="${b.grant}"`), op);
+
+  // Opened for connector a, the form carries a's label and profile: it must not be able to post them to b.
+  const opened = (await f.page(`?grant=${a.grant}&server=xmsg&flow=${flow.flow}&subscription=sub_live`)).html;
+  for (const op of ["set_connector", "revoke_connector"]) {
+    assert.ok(formOf(opened, op).includes(`<option value="${a.grant}" selected>`), op);
+    assert.ok(!formOf(opened, op).includes(b.grant), `${op} still offers another connector`);
+  }
+  for (const op of ["test_server", "remove_server"]) assert.deepEqual(formOf(opened, op).match(/<option value="[^"]*"/g), [`<option value="xmsg"`], op);
+  // A selected built-in server cannot be removed, so that form keeps its own list.
+  assert.deepEqual(formOf((await f.page("?server=fxtwitter")).html, "remove_server").match(/<option value="[^"]*"/g), [`<option value=""`, `<option value="xmsg"`]);
+  // The way to another row is the selected row's own link.
+  assert.ok(opened.includes(`已選取 <a href="/admin#connectors">取消</a>`));
+
+  // The link of each row carries the row's name as text, escaped, for a reader that hears only "選取".
+  assert.ok(plain.includes(`選取<span class="visually-hidden">：ChatGPT UK（${a.grant.slice(0, 6)}）</span>`));
+  assert.ok(plain.includes(`選取<span class="visually-hidden">：ChatGPT（${b.grant.slice(0, 6)}）</span>`));
+  assert.ok(plain.includes(`選取<span class="visually-hidden">：xmsg（xmsg）</span>`));
+  const named = setup();
+  const odd = await named.connect("a <b> & </b> c");
+  assert.ok((await named.page()).html.includes(`選取<span class="visually-hidden">：a &lt;b&gt; &amp; &lt;/b&gt; c（${odd.grant.slice(0, 6)}）</span>`));
+});
