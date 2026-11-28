@@ -96,6 +96,8 @@ Every client authenticates with an OAuth access token; there is no static token.
 
   The response is `{"redirect": "..."}`; send the browser there. A `/machines/mcp` flow needs no `profile`
   (it is always `machines`). A POST with any other `Origin` than the gateway is refused.
+- A grant lasts 30 days from its last refresh, and at most a year from approval. Refresh tokens rotate; replaying
+  a used one revokes the grant.
 - Every grant carries `OAUTH_GENERATION`; setting a new value revokes every grant at once.
 
 ## Secrets
