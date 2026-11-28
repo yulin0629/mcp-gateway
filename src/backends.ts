@@ -24,8 +24,8 @@ export interface Backend {
   watchable?: boolean;
 }
 
-// "machines" is DevSpace only: shell access stays out of the grants that also read untrusted web content,
-// including "all".
+// "machines" is DevSpace only, for a connector that should have shell and nothing else. "all" reaches every
+// backend, shell included: the owner's clients approve each call_write_tool call (destructiveHint true).
 export const PROFILES = ["personal", "work", "machines", "all"];
 export const DEFAULT_PROFILE = "personal";
 
@@ -127,8 +127,8 @@ export const BACKENDS: Backend[] = [
   },
 ];
 
-// "all" is every backend except the machines: shell access is only ever granted as "machines" on purpose,
-// never picked up by a grant (or the static token) that was approved for something else.
+// "all" is every backend, the machines included, so one connector per account is enough. That also covers
+// the static token and every grant approved as "all".
 export function visible(profile: string): Backend[] {
-  return BACKENDS.filter((b) => b.profiles.includes(profile) || (profile === "all" && !b.profiles.includes("machines")));
+  return BACKENDS.filter((b) => profile === "all" || b.profiles.includes(profile));
 }

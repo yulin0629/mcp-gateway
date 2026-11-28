@@ -101,10 +101,9 @@ const MACHINES = ["devspace-m2", "devspace-m4", "devspace-mbp", "devspace-oracle
 const MACHINE_URLS = Object.fromEntries(["M2", "M4", "MBP", "ORACLE"].map((m) => [`DEVSPACE_${m}_URL`, `https://devspace-${m.toLowerCase()}.example.com/mcp`]));
 const MACHINE_ENV = { ...ENV, ...MACHINE_URLS, DEVSPACE_M2_TOKEN: "m2", DEVSPACE_M4_TOKEN: "m4", DEVSPACE_MBP_TOKEN: "mbp", DEVSPACE_ORACLE_TOKEN: "or" };
 
-test("the machines (DevSpace) need the machines profile; personal, work and all grants cannot reach them", async (t) => {
+test("the machines (DevSpace) are reached by the machines and all profiles only", async (t) => {
   backend(t, { text: "v1", calls: [] });
-  // all = every backend except machines, so a grant approved before DevSpace existed did not gain shell.
-  for (const [profile, machines, fxtwitter] of [["personal", false, true], ["work", false, false], ["machines", true, false], ["all", false, true]] as const) {
+  for (const [profile, machines, fxtwitter] of [["personal", false, true], ["work", false, false], ["machines", true, false], ["all", true, true]] as const) {
     const call = client(profile, MACHINE_ENV);
     const ids = payload(await call("tools/call", { name: "search_tools", arguments: {} })).servers.map((s: any) => s.server);
     for (const id of MACHINES) assert.equal(ids.includes(id), machines, `${profile} ${id}`);
