@@ -25,6 +25,7 @@ jobs:
           fetch-depth: 1
 
       - name: Run Claude Code Review
+        id: review
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -35,3 +36,11 @@ jobs:
           plugins: 'code-review@claude-code-plugins'
           # --comment: without it the plugin reports to the log only and posts nothing on the PR.
           prompt: '/code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment'
+
+      # The action hides Claude's output; its last message says what the review concluded or why it stopped.
+      - name: Show the review result
+        if: always() && steps.review.outputs.execution_file != ''
+        env:
+          EXECUTION_FILE: ${{ steps.review.outputs.execution_file }}
+        run: |
+          jq -r '[.. | objects | select(.type? == "result")] | last | .result // "no result text"' "$EXECUTION_FILE" | tee -a "$GITHUB_STEP_SUMMARY"
