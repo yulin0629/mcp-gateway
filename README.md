@@ -1,0 +1,115 @@
+# mcp-gateway
+
+One MCP endpoint in front of the self-hosted MCP servers. Each chat account connects once; a new backend
+is added here and never requires touching the accounts again.
+
+Endpoint: `https://mcp-gateway.yulin0629.workers.dev/mcp`, and `https://mcp-gateway.yulin0629.workers.dev/machines/mcp`
+for shell on the owner's machines (see below).
+
+## What a client sees
+
+- **Three fixed tools.** `search_tools` (catalog and argument schemas), `call_tool` (read-only tools),
+  `call_write_tool` (tools that change something). The list never changes, so clients that freeze the
+  tool list at connect time still reach every backend, and the context cost stays constant.
+- **Skills** (`io.modelcontextprotocol/skills`). One skill per backend, generated from its live tool list
+  plus the notes in `src/backends.ts`. Clients load a skill only when they need that backend.
+- **Events** (`io.modelcontextprotocol/events`). One event type, `tool_result.changed`: watch a read-only
+  backend tool with fixed arguments and fire when its result changes. Delivery by poll (stateless, the
+  cursor is the result hash) or webhook (signed with Standard Webhooks, checked on a Durable Object alarm).
+  The whole result is compared, so a tool whose output carries live counters (Reddit scores) fires on
+  almost every check. A revoked grant's webhook subscriptions run until they expire (at most 24 hours).
+- **A failing backend is skipped.** Its tool list is retried once a minute (6 s limit); the other
+  backends keep working and `search_tools` reports it as unavailable.
+- **Both protocol eras.** MCP 2026-07-28 requests and the 2025-era `initialize` handshake on the same URL.
+
+## Backends and profiles
+
+`src/backends.ts` lists the backends. Each names the profiles that may reach it:
+
+| Profile | Reaches |
+|---|---|
+| `personal` (default) | fxtwitter, reddit, discord, threads, facebook, agentmemory |
+| `work` | azure-boards (company project data) |
+| `machines` | devspace-m2, devspace-m4, devspace-mbp, devspace-oracle (shell on the owner's machines); only on `/machines/mcp` |
+| `all` | every backend except the machines; also what the static gateway token gets |
+
+The profile is chosen when an authorization is approved and stays with that grant.
+
+The four `devspace-*` backends are DevSpace on the owner's machines. They run shell commands with the
+owner's permissions, so a `machines` grant can run commands on all four machines. They sit on their own
+OAuth resource, `/machines/mcp`: a grant there is always `machines`, a grant on `/mcp` never is, and the
+static gateway token does not open `/machines/mcp`. So a grant approved for something else never picks up
+shell access, and a client adds the machines as a second connector (claude.ai refuses two connectors with
+the same URL) with its own approval switch, apart from the connector that reads untrusted web text
+(Reddit, X, Threads, Facebook, Discord). The binding lives in `profilesFor()` in `src/oauth.ts`.
+
+Through the gateway DevSpace loses two things: its `initialize` instructions (the essentials are in each
+backend's notes, which end up in its skill) and its UI panel (`_meta.ui.resourceUri`, the workspace and diff
+view), because tool `_meta` and resources are not forwarded. A `tools/call` to DevSpace stops after 95 s,
+before Cloudflare's 100 s origin limit; the command may still be running on the machine. Events cannot
+watch DevSpace tools.
+
+`scripts/devspace-parity.py` checks that nothing else differs. On each machine it compares DevSpace called
+directly (over SSH) with DevSpace through `/machines/mcp`: the tool list (names, read-only flags, descriptions,
+schemas), and one scenario of open, write, read, edit, bash, a large output, failures, an image and
+show_changes. Run it after a change to the gateway or to DevSpace, from the MacBook Pro:
+`python3 -I scripts/devspace-parity.py` (exit 0 = all four machines match).
+
+`search_tools` with a query lists each tool once with `servers: [{ server, title }]`. A tool that is the same
+(name, argument schema, read-only flag) on several servers is one entry naming all of them; pass exactly one
+of those ids as `server`. A backend is listed only when a request needs it, so a sleeping machine delays
+`search_tools` and the skills listing (up to 6 s, once a minute) but not a call to another backend.
+
+To add a backend: add an entry to `src/backends.ts`, give the backend a token the gateway can present,
+store it with `wrangler secret put <TOKEN_ENV>`, add a service binding in `wrangler.jsonc` if it is a
+Worker on the same account, and deploy. A host that should not appear in the source goes in a secret named
+by `urlEnv` instead of `url`. A backend whose token or URL secret is missing is reported as
+"not configured on the gateway" instead of failing the gateway.
+
+A tool call through an OAuth grant carries the chat product behind it (`claude-web`, `chatgpt-web`, `grok-web`,
+`gemini-web`, from the callback the grant was issued through) in `X-AgentMemory-MCP-Client`; agentmemory adds it to the tags of a
+saved lesson, and the other backends ignore it.
+
+A backend must answer stateless MCP 2026-07-28 requests with Bearer authentication, and every tool must
+carry `annotations.readOnlyHint`. A tool without `readOnlyHint: true` counts as a write: `call_tool`
+refuses it and events cannot watch it.
+
+## Authorization
+
+- Static Bearer: Worker secret `MCP_BEARER_TOKEN` (owner, profile `all`, `/mcp` only).
+- OAuth: DCR + PKCE S256, state in the `OAuthState` Durable Object. Accepted callbacks: ChatGPT,
+  Claude (`claude.ai` and `claude.com`), Grok, Gemini (six user-bound `oauth-redirect*.googleusercontent.com`
+  callbacks in one registration, so a registration may carry up to 8). Refused registrations are logged
+  (`wrangler tail`) to find a new client's callback. Client ID Metadata Documents are not advertised, because
+  ChatGPT switches to them as soon as a server does and its fetch of the metadata has failed before.
+- Approving a flow: type the gateway token on the consent page and pick a profile, or script it:
+
+  ```bash
+  curl -s -X POST https://mcp-gateway.yulin0629.workers.dev/oauth/approve \
+    -H "Authorization: Bearer $MCP_GATEWAY_BEARER_TOKEN" \
+    --data-urlencode "flow=<hidden flow field of the consent page>" --data-urlencode "profile=personal"
+  ```
+
+  The response is `{"redirect": "..."}`; send the browser there. A `/machines/mcp` flow needs no `profile`
+  (it is always `machines`).
+
+## Secrets
+
+| Worker secret | Value |
+|---|---|
+| `MCP_BEARER_TOKEN` | the gateway's own token |
+| `FXTWITTER_TOKEN` | fxtwitter-mcp's `MCP_BEARER_TOKEN` |
+| `REDDITAPIS_TOKEN`, `DISCORD_TOKEN`, `AZURE_BOARDS_TOKEN`, `THREADS_TOKEN`, `FACEBOOK_TOKEN` | the `GATEWAY_TOKEN` secret set on those Workers |
+| `DEVSPACE_M2_TOKEN`, `DEVSPACE_M4_TOKEN`, `DEVSPACE_MBP_TOKEN`, `DEVSPACE_ORACLE_TOKEN` | `staticBearerToken` in `~/.devspace/auth.json` on that machine |
+| `DEVSPACE_M2_URL`, `DEVSPACE_M4_URL`, `DEVSPACE_MBP_URL`, `DEVSPACE_ORACLE_URL` | that machine's DevSpace MCP endpoint (`https://<host>/mcp`) |
+| `AGENTMEMORY_TOKEN` | agentmemory-mcp's Bearer |
+| `AGENTMEMORY_URL` | agentmemory-mcp's endpoint |
+
+## Development
+
+```bash
+npm ci
+npm run types
+npm run check
+npm test
+```

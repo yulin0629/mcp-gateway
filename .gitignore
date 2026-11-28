@@ -1,0 +1,10 @@
+node_modules
+.wrangler
+dist
+*.log
+.DS_Store
+.dev.vars
+.npm-prefix
+.npm-cache
+.deploy-token.txt
+.cf-api-token

@@ -1,0 +1,23 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "mcp-gateway",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "OAUTH_STATE", "class_name": "OAuthState" },
+      { "name": "EVENT_HUB", "class_name": "EventHub" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["OAuthState", "EventHub"] }],
+  // Backends on the same account are reached through service bindings.
+  "services": [
+    { "binding": "FXTWITTER", "service": "fxtwitter-mcp" },
+    { "binding": "REDDITAPIS", "service": "redditapis-mcp" },
+    { "binding": "DISCORD", "service": "discord-mcp" },
+    { "binding": "AZURE_BOARDS", "service": "azure-boards-mcp" },
+    { "binding": "THREADS", "service": "threads-mcp" },
+    { "binding": "FACEBOOK", "service": "facebook-mcp" }
+  ]
+}

@@ -1,0 +1,421 @@
+// OAuth state is durable; the MCP transport itself remains stateless.
+import { PROFILES, DEFAULT_PROFILE } from "./backends.ts";
+export const ISSUER = "https://mcp-gateway.yulin0629.workers.dev";
+export const RESOURCE = `${ISSUER}/mcp`;
+// Shell on the owner's machines is a resource of its own, so a client holds it as a separate connector
+// (claude.ai refuses a second connector with the same URL) with its own approval switch.
+export const MACHINES_RESOURCE = `${ISSUER}/machines/mcp`;
+const RESOURCES = [RESOURCE, MACHINES_RESOURCE];
+// The machines resource only ever carries the machines profile, and the main resource never does.
+export function profilesFor(resource: string): string[] {
+  return resource === MACHINES_RESOURCE ? ["machines"] : PROFILES.filter((p) => p !== "machines");
+}
+function defaultProfile(resource: string): string {
+  return resource === MACHINES_RESOURCE ? "machines" : DEFAULT_PROFILE;
+}
+export const SCOPE = "mcp";
+const ACCESS_SECONDS = 3600;
+const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
+const FLOW_MS = 10 * 60 * 1000;
+const CODE_MS = 60 * 1000;
+const COOKIE = "__Host-mcp-gateway-oauth-";
+
+interface Expiring { expires: number }
+interface Client extends Expiring { redirects: string[]; name: string }
+interface Flow extends Expiring {
+  client: string; redirect: string; state: string; challenge: string; csrf: string; resource: string;
+}
+// profile is chosen at approval and decides which backends the grant can reach.
+interface Code extends Flow { generation: string; profile: string }
+// tag: the chat product, from the callback this grant was issued through (a client may register several).
+interface Family extends Expiring { client: string; generation: string; revoked: boolean; resource: string; scope: string; profile: string; tag?: string }
+interface Token extends Expiring { family: string; used?: boolean }
+// This small storage surface also allows deterministic, listener-free tests.
+export interface OAuthTransaction {
+  get<T>(key: string): Promise<T | undefined>;
+  put<T>(key: string, value: T): Promise<void>;
+  delete(key: string | string[]): Promise<unknown>;
+  list<T>(options?: { prefix?: string; limit?: number; startAfter?: string }): Promise<Map<string, T>>;
+}
+export interface OAuthStorage extends OAuthTransaction {
+  transaction<T>(fn: (storage: OAuthTransaction) => Promise<T>): Promise<T>;
+  getAlarm(): Promise<number | null>;
+  setAlarm(time: number): Promise<void>;
+}
+interface AuthEnv { MCP_BEARER_TOKEN: string; OAUTH_STATE?: DurableObjectNamespace }
+
+function random(): string {
+  return base64(crypto.getRandomValues(new Uint8Array(32)));
+}
+function base64(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+export async function digest(value: string): Promise<string> {
+  return base64(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))));
+}
+async function equal(a: string, b: string): Promise<boolean> {
+  const [left, right] = await Promise.all([digest(a), digest(b)]);
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+  return diff === 0;
+}
+function json(value: unknown, status = 200): Response {
+  return new Response(JSON.stringify(value), { status, headers: {
+    "Content-Type": "application/json", "Cache-Control": "no-store", "Pragma": "no-cache",
+    "Access-Control-Allow-Origin": "*",
+  } });
+}
+function error(code: string, status = 400): Response { return json({ error: code }, status); }
+function live<T extends Expiring>(value: T | undefined): value is T {
+  return !!value && value.expires > Date.now();
+}
+function escape(value: string): string {
+  return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
+}
+function allowedRedirect(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 512) return false;
+  // Exact registered values are checked again at authorization and code exchange.
+  // Only ChatGPT, Claude, Grok and Gemini callbacks are supported; never fetch client-supplied URLs.
+  return value === "https://chatgpt.com/connector_platform_oauth_redirect" ||
+    /^https:\/\/chatgpt\.com\/connector\/oauth\/[A-Za-z0-9_-]+$/.test(value) ||
+    value === "https://claude.ai/api/mcp/auth_callback" ||
+    value === "https://claude.com/api/mcp/auth_callback" ||
+    value === "https://grok.com/connectors-oauth-exchange-code/" ||
+    // Gemini: user-bound callbacks on Google's production, sandbox and test redirect hosts, /r/ and /a/.
+    /^https:\/\/oauth-redirect(-sandbox|-test)?\.googleusercontent\.com\/[ra]\/[A-Za-z0-9_-]+$/.test(value);
+}
+// The chat product behind a grant, from its registered callback; agentmemory tags saved lessons with it.
+export function clientTag(redirect: string | undefined): string | undefined {
+  const host = redirect ? new URL(redirect).hostname : "";
+  if (host === "claude.ai" || host === "claude.com") return "claude-web";
+  if (host === "chatgpt.com") return "chatgpt-web";
+  if (host === "grok.com") return "grok-web";
+  if (host.endsWith(".googleusercontent.com")) return "gemini-web";
+  return undefined;
+}
+export function discovery(path: string): Response | null {
+  const resource = path === "/.well-known/oauth-protected-resource" || path === "/.well-known/oauth-protected-resource/mcp" ? RESOURCE
+    : path === "/.well-known/oauth-protected-resource/machines/mcp" ? MACHINES_RESOURCE : null;
+  if (resource) {
+    return json({ resource, authorization_servers: [ISSUER], scopes_supported: [SCOPE], bearer_methods_supported: ["header"] });
+  }
+  if (path === "/.well-known/oauth-authorization-server") {
+    return json({ issuer: ISSUER, authorization_endpoint: `${ISSUER}/oauth/authorize`,
+      token_endpoint: `${ISSUER}/oauth/token`, registration_endpoint: `${ISSUER}/oauth/register`,
+      revocation_endpoint: `${ISSUER}/oauth/revoke`, scopes_supported: [SCOPE],
+      response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"],
+      token_endpoint_auth_methods_supported: ["none"], code_challenge_methods_supported: ["S256"],
+      authorization_response_iss_parameter_supported: true });
+  }
+  return null;
+}
+export function challenge(resource = RESOURCE): string {
+  return `Bearer resource_metadata="${ISSUER}/.well-known/oauth-protected-resource${new URL(resource).pathname}", scope="${SCOPE}"`;
+}
+export function oauthStub(env: AuthEnv): DurableObjectStub | undefined {
+  return env.OAUTH_STATE?.get(env.OAUTH_STATE.idFromName("oauth"));
+}
+export interface Principal { id: string; profile: string; client?: string }
+export async function authenticate(request: Request, env: AuthEnv, resource = RESOURCE): Promise<Principal | null> {
+  const match = /^Bearer\s+(\S+)$/i.exec(request.headers.get("Authorization")?.trim() ?? "");
+  // Credentials in query strings are deliberately rejected.
+  if (!match || match[1].length > 512 || !env.MCP_BEARER_TOKEN) return null;
+  // The static token is profile all on the main resource; it never opens the machines resource.
+  if (await equal(match[1], env.MCP_BEARER_TOKEN)) return resource === RESOURCE ? { id: "static", profile: "all" } : null;
+  const stub = oauthStub(env);
+  if (!stub) return null;
+  const response = await stub.fetch(`${ISSUER}/internal/verify?resource=${encodeURIComponent(resource)}`, { method: "POST", body: match[1] });
+  return response.status === 200 ? await response.json() as Principal : null;
+}
+
+export class OAuthState {
+  private storage: OAuthStorage;
+  private env: AuthEnv;
+  constructor(ctx: { storage: OAuthStorage }, env: AuthEnv) { this.storage = ctx.storage; this.env = env; }
+
+  async alarm(): Promise<void> {
+    let startAfter: string | undefined;
+    do {
+      const records = await this.storage.list<Expiring>({ limit: 500, ...(startAfter ? { startAfter } : {}) });
+      if (!records.size) break;
+      const expired = [...records].filter(([, value]) => typeof value === "object" && value !== null && value.expires <= Date.now()).map(([key]) => key);
+      if (expired.length) await this.storage.transaction(async (store) => {
+        let removedClients = 0;
+        for (const key of expired) {
+          const current = await store.get<Expiring>(key);
+          if (current && current.expires <= Date.now()) {
+            await store.delete(key);
+            if (key.startsWith("client:")) removedClients++;
+          }
+        }
+        if (removedClients) await store.put("client-count", Math.max(0, (await store.get<number>("client-count") ?? 0) - removedClients));
+      });
+      startAfter = [...records.keys()].at(-1);
+      if (records.size < 500) break;
+    } while (startAfter);
+    await this.storage.setAlarm(Date.now() + 60 * 60 * 1000);
+  }
+
+  private async limit(request: Request, category: string, maximum: number, shared = false): Promise<boolean> {
+    // debt: ceiling: one personal OAuth authority, 10,000 registrations; upgrade:
+    // shard authorities and introduce a managed identity provider for public use.
+    const ip = shared ? "global" : await digest(request.headers.get("CF-Connecting-IP") ?? "unknown");
+    const hour = Math.floor(Date.now() / 3600000);
+    const key = `rate:${category}:${ip}:${hour}`;
+    return this.storage.transaction(async (store) => {
+      const record = await store.get<Expiring & { count: number }>(key);
+      const count = (record?.count ?? 0) + 1;
+      if (count > maximum) return false;
+      await store.put(key, { count, expires: (hour + 1) * 3600000 });
+      return true;
+    });
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const path = new URL(request.url).pathname;
+    if (!this.env.MCP_BEARER_TOKEN) return error("temporarily_unavailable", 503);
+    if (path === "/internal/verify" && request.method === "POST") {
+      const resource = new URL(request.url).searchParams.get("resource") ?? RESOURCE;
+      const key = `access:${await digest(await request.text())}`;
+      const token = await this.storage.get<Token>(key);
+      const family = token ? await this.storage.get<Family>(`family:${token.family}`) : undefined;
+      const valid = live(token) && live(family) && !family.revoked && family.resource === resource && family.scope === SCOPE &&
+        profilesFor(resource).includes(family.profile) &&
+        await equal(family.generation, await digest(this.env.MCP_BEARER_TOKEN));
+      if (!valid) return new Response(null, { status: 401 });
+      // Families issued before tags were stored fall back to the first registered callback.
+      const client = family.tag ?? clientTag((await this.storage.get<Client>(`client:${family.client}`))?.redirects[0]);
+      return json({ id: token.family, profile: family.profile, client } satisfies Principal);
+    }
+    // Bound all public payloads before parsing, including requests without Content-Length.
+    if (request.method === "POST") {
+      const body = await limitedBody(request);
+      if (body === null) return error("invalid_request", 413);
+      request = new Request(request, { body });
+    }
+    if (await this.storage.getAlarm() === null) await this.storage.setAlarm(Date.now() + 60 * 60 * 1000);
+    try {
+      if (path === "/oauth/register" && request.method === "POST") return await this.register(request);
+      if (path === "/oauth/authorize" && request.method === "GET") return await this.begin(request);
+      if (path === "/oauth/authorize" && request.method === "POST") return await this.approve(request);
+      if (path === "/oauth/approve" && request.method === "POST") return await this.approveByBearer(request);
+      if (path === "/oauth/token" && request.method === "POST") return await this.token(request);
+      if (path === "/oauth/revoke" && request.method === "POST") return await this.revoke(request);
+      return error("invalid_request", 404);
+    } catch (err) {
+      if (err instanceof SyntaxError || err instanceof TypeError) return error("invalid_request");
+      throw err;
+    }
+  }
+
+  private async register(request: Request): Promise<Response> {
+    if (!await this.limit(request, "register", 30) || !await this.limit(request, "register-all", 120, true)) return error("slow_down", 429);
+    const body = await request.json() as Record<string, unknown>;
+    if (!body || typeof body !== "object") return error("invalid_client_metadata");
+    const redirects = body.redirect_uris;
+    if (!Array.isArray(redirects) || redirects.length < 1 || redirects.length > 8 || !redirects.every(allowedRedirect) ||
+      (body.token_endpoint_auth_method !== undefined && body.token_endpoint_auth_method !== "none") ||
+      (body.grant_types !== undefined && (!Array.isArray(body.grant_types) || !body.grant_types.every((g) => g === "authorization_code" || g === "refresh_token"))) ||
+      (body.response_types !== undefined && (!Array.isArray(body.response_types) || body.response_types.length !== 1 || body.response_types[0] !== "code"))) {
+      // A registration request carries no secret; the log is how a new client's callback is found (wrangler tail).
+      console.warn("oauth register refused", JSON.stringify(body).slice(0, 2000));
+      return error("invalid_client_metadata");
+    }
+    const id = random();
+    const name = typeof body.client_name === "string" ? body.client_name.slice(0, 120) : "MCP client";
+    const created = await this.storage.transaction(async (store) => {
+      const count = await store.get<number>("client-count") ?? 0;
+      if (count >= 10000) return false;
+      await store.put("client-count", count + 1);
+      await store.put<Client>(`client:${id}`, { redirects, name, expires: Date.now() + 24 * 60 * 60 * 1000 });
+      return true;
+    });
+    if (!created) return error("temporarily_unavailable", 503);
+    return json({ client_id: id, client_id_issued_at: Math.floor(Date.now() / 1000), redirect_uris: redirects,
+      client_name: name, token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }, 201);
+  }
+
+  private async begin(request: Request): Promise<Response> {
+    if (!await this.limit(request, "authorize", 60)) return error("slow_down", 429);
+    const params = new URL(request.url).searchParams;
+    if ([...params.keys()].some((key) => params.getAll(key).length !== 1)) return error("invalid_request");
+    const clientId = params.get("client_id") ?? "";
+    const client = await this.storage.get<Client>(`client:${clientId}`);
+    const redirect = params.get("redirect_uri") ?? "";
+    if (!live(client) || !client.redirects.includes(redirect)) return error("invalid_request");
+    const challenge = params.get("code_challenge") ?? "";
+    if (params.get("response_type") !== "code" || params.get("code_challenge_method") !== "S256" ||
+      !/^[A-Za-z0-9_-]{43}$/.test(challenge) || !RESOURCES.includes(params.get("resource") ?? "") ||
+      (params.get("scope") !== null && params.get("scope") !== SCOPE) || (params.get("state")?.length ?? 0) > 2048) {
+      return error("invalid_request");
+    }
+    const resource = params.get("resource")!;
+    const id = random();
+    const csrf = random();
+    await this.storage.put<Flow>(`flow:${id}`, { client: clientId, redirect, state: params.get("state") ?? "", challenge,
+      csrf: await digest(csrf), resource, expires: Date.now() + FLOW_MS });
+    const options = profilesFor(resource).map((p) => `<option value="${p}"${p === defaultProfile(resource) ? " selected" : ""}>${p}</option>`).join("");
+    const shell = resource === MACHINES_RESOURCE ? "<p><strong>這個連接器能在你的機器上讀寫檔案、執行指令。</strong></p>" : "";
+    return new Response(`<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>授權 MCP Gateway</title>
+      <h1>授權 MCP Gateway</h1><p>應用程式：${escape(client.name)}（${escape(new URL(redirect).origin)}）</p>
+      <p>允許這個應用程式經閘道使用所選工具組裡的 MCP 工具。</p>${shell}
+      <form method="post" action="/oauth/authorize"><input type="hidden" name="flow" value="${id}">
+      <label>工具組 <select name="profile">${options}</select></label>
+      <label>Gateway Token <input type="password" name="password" required autocomplete="off"></label>
+      <button name="decision" value="approve">允許連接</button><button name="decision" value="deny" formnovalidate>取消</button></form></html>`, {
+      headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+        // Chromium applies form-action to the redirect after the POST, so the callback origin must be listed.
+        "Content-Security-Policy": `default-src 'none'; form-action 'self' ${new URL(redirect).origin}; frame-ancestors 'none'; base-uri 'none'`,
+        "X-Content-Type-Options": "nosniff",
+        "Set-Cookie": `${COOKIE}${id}=${csrf}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600` },
+    });
+  }
+
+  private async approve(request: Request): Promise<Response> {
+    if (request.headers.get("Origin") !== ISSUER) return error("invalid_request", 403);
+    if (!await this.limit(request, "login", 10)) return error("slow_down", 429);
+    const params = await form(request);
+    if (!params) return error("invalid_request");
+    const id = params.get("flow") ?? "";
+    const csrf = request.headers.get("Cookie")?.split(";").map((part) => part.trim())
+      .find((part) => part.startsWith(`${COOKIE}${id}=`))?.split("=")[1] ?? "";
+    const csrfHash = await digest(csrf);
+    const denied = params.get("decision") === "deny";
+    if (!denied && (params.get("decision") !== "approve" || !await equal(params.get("password") ?? "", this.env.MCP_BEARER_TOKEN))) {
+      return error("access_denied", 403);
+    }
+    const location = await this.finish(id, denied, csrfHash, params.get("profile"));
+    if (!location) return error("invalid_request", 403);
+    return new Response(null, { status: 303, headers: { Location: location, "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer", "Set-Cookie": `${COOKIE}${id}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0` } });
+  }
+
+  // Approval without the consent form: the caller proves the MCP credential in the Authorization
+  // header and then sends the browser to the returned callback URL. For scripted setup.
+  private async approveByBearer(request: Request): Promise<Response> {
+    if (!await this.limit(request, "login", 10)) return error("slow_down", 429);
+    const match = /^Bearer\s+(\S+)$/i.exec(request.headers.get("Authorization")?.trim() ?? "");
+    if (!match || !await equal(match[1], this.env.MCP_BEARER_TOKEN)) return error("access_denied", 403);
+    const params = await form(request);
+    const location = params ? await this.finish(params.get("flow") ?? "", false, null, params.get("profile")) : undefined;
+    if (!location) return error("invalid_request");
+    return json({ redirect: location });
+  }
+
+  // csrfHash null = the caller was authenticated by Bearer, so no browser cookie binds the flow.
+  // profile null = the default of the flow's resource; a profile the resource does not carry refuses the approval.
+  private async finish(id: string, denied: boolean, csrfHash: string | null, chosen: string | null): Promise<string | undefined> {
+    const generation = await digest(this.env.MCP_BEARER_TOKEN);
+    let profile = "";
+    const code = random();
+    const key = `code:${await digest(code)}`;
+    const flow = await this.storage.transaction(async (store) => {
+      const value = await store.get<Flow>(`flow:${id}`);
+      if (!live(value) || (csrfHash !== null && value.csrf !== csrfHash)) return undefined;
+      const resource = value.resource ?? RESOURCE; // flows from before /machines/mcp existed
+      profile = chosen ?? defaultProfile(resource);
+      if (!denied && !profilesFor(resource).includes(profile)) return undefined;
+      const client = await store.get<Client>(`client:${value.client}`);
+      if (!live(client)) return undefined;
+      if (!denied) await store.put(`client:${value.client}`, { ...client, expires: Number.MAX_SAFE_INTEGER });
+      await store.delete(`flow:${id}`);
+      if (!denied) await store.put<Code>(key, { ...value, resource, generation, profile, expires: Date.now() + CODE_MS });
+      return value;
+    });
+    if (!flow) return undefined;
+    const callback = new URL(flow.redirect);
+    callback.searchParams.set(denied ? "error" : "code", denied ? "access_denied" : code);
+    if (flow.state) callback.searchParams.set("state", flow.state);
+    callback.searchParams.set("iss", ISSUER);
+    return callback.href;
+  }
+
+  private async token(request: Request): Promise<Response> {
+    if (!await this.limit(request, "token", 120)) return error("slow_down", 429);
+    const params = await form(request);
+    const resource = params?.get("resource") ?? "";
+    if (!params || !RESOURCES.includes(resource) || params.has("client_secret") || request.headers.has("Authorization")) return error("invalid_request");
+    const clientId = params.get("client_id") ?? "";
+    if (!live(await this.storage.get<Client>(`client:${clientId}`))) return error("invalid_client");
+    const grant = params.get("grant_type");
+    if (grant !== "authorization_code" && grant !== "refresh_token") return error("unsupported_grant_type");
+    if (params.has("scope") && params.get("scope") !== SCOPE) return error("invalid_scope");
+    const access = random();
+    const refresh = random();
+    const [accessKey, refreshKey, generation] = await Promise.all([digest(access), digest(refresh), digest(this.env.MCP_BEARER_TOKEN)]);
+    const incomingKey = await digest(params.get(grant === "authorization_code" ? "code" : "refresh_token") ?? "");
+    const verifier = params.get("code_verifier") ?? "";
+    if (grant === "authorization_code" && !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) return error("invalid_grant");
+    const pkce = await digest(verifier);
+    const familyId = random();
+    const result = await this.storage.transaction(async (store) => {
+      let id: string;
+      let family: Family;
+      if (grant === "authorization_code") {
+        const code = await store.get<Code>(`code:${incomingKey}`);
+        if (!live(code) || code.client !== clientId || code.redirect !== params.get("redirect_uri") ||
+          code.challenge !== pkce || code.generation !== generation || code.resource !== resource) return false;
+        await store.delete(`code:${incomingKey}`);
+        id = familyId;
+        family = { client: clientId, generation, revoked: false, resource, scope: SCOPE, profile: code.profile, tag: clientTag(code.redirect), expires: Date.now() + SESSION_MS };
+      } else {
+        const old = await store.get<Token>(`refresh:${incomingKey}`);
+        const value = old ? await store.get<Family>(`family:${old.family}`) : undefined;
+        if (!live(old) || !live(value) || value.client !== clientId || value.generation !== generation || value.revoked || value.resource !== resource || value.scope !== SCOPE ||
+          !profilesFor(resource).includes(value.profile)) return false;
+        if (old.used) {
+          await store.put(`family:${old.family}`, { ...value, revoked: true });
+          return false;
+        }
+        id = old.family;
+        family = value;
+        await store.put(`refresh:${incomingKey}`, { ...old, used: true });
+      }
+      await store.put(`family:${id}`, family);
+      await store.put<Token>(`access:${accessKey}`, { family: id, expires: Math.min(Date.now() + ACCESS_SECONDS * 1000, family.expires) });
+      await store.put<Token>(`refresh:${refreshKey}`, { family: id, expires: family.expires });
+      return Math.max(0, Math.floor((Math.min(Date.now() + ACCESS_SECONDS * 1000, family.expires) - Date.now()) / 1000));
+    });
+    if (result === false) return error("invalid_grant");
+    return json({ access_token: access, token_type: "Bearer", expires_in: result, refresh_token: refresh, scope: SCOPE });
+  }
+
+  private async revoke(request: Request): Promise<Response> {
+    if (!await this.limit(request, "revoke", 120)) return error("slow_down", 429);
+    const params = await form(request);
+    if (!params) return error("invalid_request");
+    const hash = await digest(params.get("token") ?? "");
+    await this.storage.transaction(async (store) => {
+      const token = await store.get<Token>(`refresh:${hash}`) ?? await store.get<Token>(`access:${hash}`);
+      const family = token ? await store.get<Family>(`family:${token.family}`) : undefined;
+      if (token && live(family) && family.client === params.get("client_id")) await store.put(`family:${token.family}`, { ...family, revoked: true });
+    });
+    return json({});
+  }
+}
+
+async function form(request: Request): Promise<URLSearchParams | null> {
+  if (request.headers.get("Content-Type")?.split(";")[0].trim() !== "application/x-www-form-urlencoded") return null;
+  const params = new URLSearchParams(await request.text());
+  if ([...params.keys()].some((key) => params.getAll(key).length !== 1)) return null;
+  return params;
+}
+
+
+async function limitedBody(request: Request): Promise<string | null> {
+  const reader = request.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > 8192) { await reader.cancel(); return null; }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return new TextDecoder().decode(bytes);
+}

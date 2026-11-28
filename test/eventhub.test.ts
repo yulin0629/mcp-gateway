@@ -1,0 +1,182 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createMcpHandler } from "@modelcontextprotocol/server";
+import { createServer } from "../src/mcp.ts";
+import { EventHub } from "../src/events.ts";
+
+// Map-backed stand-in for Durable Object storage; values are cloned like the real one.
+class Storage {
+  map = new Map<string, any>();
+  alarmAt: number | null = null;
+  async get(key: string) { const v = this.map.get(key); return v === undefined ? undefined : structuredClone(v); }
+  async put(key: string, value: any) { this.map.set(key, structuredClone(value)); }
+  async delete(key: string) { return this.map.delete(key); }
+  async list(options?: { prefix?: string }) {
+    return new Map([...this.map].filter(([k]) => !options?.prefix || k.startsWith(options.prefix)).map(([k, v]) => [k, structuredClone(v)]));
+  }
+  async getAlarm() { return this.alarmAt; }
+  async setAlarm(time: number) { this.alarmAt = time; }
+  subs() { return [...this.map.keys()].filter((k) => k.startsWith("sub:")); }
+}
+
+const ENV = { FXTWITTER_TOKEN: "fx-token" };
+const SECRET = "whsec_" + btoa("k".repeat(32));
+const echo = (body: any) => Response.json(body.type === "verification" ? { challenge: body.challenge } : {});
+
+// Backends answer with one read-only tool whose text is state.text; everything else is the webhook receiver.
+function world(t: any) {
+  const state = { text: "v1", hooks: [] as { url: string; redirect: string; body: any }[], receiver: echo as (body: any) => Response | Promise<Response> };
+  t.mock.method(globalThis, "fetch", async (input: Request | string, init?: RequestInit) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const body = await request.json() as any;
+    if (new URL(request.url).hostname.endsWith(".workers.dev")) {
+      const result = body.method === "tools/list" ? { tools: [{ name: "get_post", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }] }
+        : { content: [{ type: "text", text: state.text }] };
+      return Response.json({ jsonrpc: "2.0", id: body.id, result });
+    }
+    state.hooks.push({ url: request.url, redirect: init?.redirect ?? request.redirect, body });
+    return state.receiver(body);
+  });
+  const storage = new Storage();
+  const hub = new EventHub({ storage }, ENV);
+  const post = async (path: string, body: unknown) =>
+    (await hub.fetch(new Request(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) }))).json() as Promise<any>;
+  const input = (id: string, over: Record<string, unknown> = {}) => ({
+    id, principal: "p1", profile: "personal", url: "https://receiver.example.com/hook", secret: SECRET, hash: "stale", ttlMs: null,
+    args: { server: "fxtwitter", tool: "get_post", arguments: { url: "u" }, interval_minutes: 5 }, ...over,
+  });
+  // Make every stored subscription due now.
+  const due = () => { for (const key of storage.subs()) storage.map.get(key).nextRun = 0; };
+  return { state, storage, hub, post, input, due };
+}
+
+test("subscribe needs the receiver to echo the challenge, and delivery never follows a redirect", async (t) => {
+  const { state, storage, hub, post, input, due } = world(t);
+
+  state.receiver = () => Response.json({ challenge: "something else" });
+  const refused = await post("/subscribe", input("sub_a"));
+  assert.equal(refused.error.code, -32015, JSON.stringify(refused));
+  assert.deepEqual(storage.subs(), [], "an unverified endpoint must not be stored");
+
+  state.receiver = echo;
+  assert.equal((await post("/subscribe", input("sub_a"))).result.id, "sub_a");
+  assert.equal(state.hooks.at(-1)!.body.type, "verification");
+
+  due();
+  state.receiver = () => new Response(null, { status: 302, headers: { Location: "https://169.254.169.254/" } });
+  await hub.alarm();
+  const delivery = state.hooks.at(-1)!;
+  assert.equal(delivery.body.name, "tool_result.changed");
+  assert.equal(delivery.redirect, "manual");
+  assert.equal(storage.map.get("sub:sub_a").lastError, "http_4xx");
+  assert.equal(storage.map.get("sub:sub_a").hash, "stale", "a failed delivery is retried, not marked as seen");
+});
+
+test("a grant holds at most 20 subscriptions; another grant is not affected", async (t) => {
+  const { storage, post, input } = world(t);
+  for (let i = 0; i < 20; i++) assert.ok((await post("/subscribe", input(`sub_${i}`))).result);
+  assert.match((await post("/subscribe", input("sub_20"))).error.message, /At most 20/);
+  assert.ok((await post("/subscribe", input("sub_other", { principal: "p2" }))).result);
+  assert.equal(storage.subs().length, 21);
+});
+
+test("concurrent subscribes cannot push a grant past 20 while their endpoints are being verified", async (t) => {
+  const { state, storage, post, input } = world(t);
+  for (let i = 0; i < 19; i++) assert.ok((await post("/subscribe", input(`sub_${i}`))).result);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  state.receiver = async (body) => { await gate; return echo(body); };
+  // New URLs need a fresh verification, so both requests wait on the receiver at the same time.
+  const a = post("/subscribe", input("sub_a", { url: "https://a.example.com/hook" }));
+  const b = post("/subscribe", input("sub_b", { url: "https://b.example.com/hook" }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release();
+  const answers = await Promise.all([a, b]);
+  assert.equal(answers.filter((x) => x.result).length, 1, JSON.stringify(answers));
+  assert.equal(storage.subs().length, 20);
+});
+
+test("expired subscriptions do not count toward the cap, and the alarm fires by the earliest expiry", async (t) => {
+  const { storage, post, input } = world(t);
+  for (let i = 0; i < 20; i++) await storage.put(`sub:old_${i}`, { ...input(`old_${i}`), intervalMs: 300_000, nextRun: Date.now() + 300_000, expires: Date.now() - 1 });
+  const answer = await post("/subscribe", input("sub_new", { ttlMs: 10 * 60_000, args: { server: "fxtwitter", tool: "get_post", arguments: { url: "u" }, interval_minutes: 1440 } }));
+  assert.ok(answer.result, JSON.stringify(answer));
+  assert.ok(storage.alarmAt! <= storage.map.get("sub:sub_new").expires, "a 24-hour interval must not keep a 10-minute subscription stored for a day");
+});
+
+test("renewing an expired subscription counts as a new one against the cap", async (t) => {
+  const { storage, post, input } = world(t);
+  for (let i = 0; i < 20; i++) assert.ok((await post("/subscribe", input(`sub_${i}`))).result);
+  await storage.put("sub:sub_old", { ...input("sub_old"), intervalMs: 300_000, nextRun: Date.now() + 300_000, expires: Date.now() - 1 });
+  assert.match((await post("/subscribe", input("sub_old"))).error?.message ?? "", /At most 20/);
+  assert.equal(storage.subs().filter((key) => storage.map.get(key).expires > Date.now()).length, 20);
+});
+
+test("a new signing secret for a verified endpoint is verified again", async (t) => {
+  const { state, post, input } = world(t);
+  assert.ok((await post("/subscribe", input("sub_a"))).result);
+  state.receiver = () => Response.json({ challenge: "the receiver does not know the new secret" });
+  const other = "whsec_" + btoa("z".repeat(32));
+  assert.equal((await post("/subscribe", input("sub_a", { secret: other }))).error?.code, -32015);
+});
+
+test("a receiver that streams a huge or broken body fails verification without being read whole or throwing", async (t) => {
+  const { state, storage, post, input } = world(t);
+  let sent = 0;
+  state.receiver = () => new Response(new ReadableStream({ pull(controller) {
+    if (sent >= 1 << 20) return controller.close();
+    sent += 1024;
+    controller.enqueue(new TextEncoder().encode("x".repeat(1024)));
+  } }));
+  assert.equal((await post("/subscribe", input("sub_a"))).error?.code, -32015);
+  assert.ok(sent < 64 * 1024, `read ${sent} bytes of a 1 MiB reply`);
+  state.receiver = () => new Response(new ReadableStream({ pull(controller) { controller.error(new Error("connection reset")); } }));
+  assert.equal((await post("/subscribe", input("sub_b"))).error?.code, -32015);
+  assert.deepEqual(storage.subs(), []);
+});
+
+test("an alarm that is mid-delivery does not undo an unsubscribe or a refresh", async (t) => {
+  const { state, storage, hub, post, input, due } = world(t);
+  await post("/subscribe", input("sub_gone"));
+  await post("/subscribe", input("sub_kept", { ttlMs: 10 * 60_000 }));
+  due();
+
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  state.receiver = async (body) => { if (body.type !== "verification") await gate; return echo(body); };
+  const running = hub.alarm();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await post("/unsubscribe", { id: "sub_gone" });
+  await post("/subscribe", input("sub_kept", { ttlMs: 24 * 60 * 60_000 }));
+  const refreshed = storage.map.get("sub:sub_kept").expires;
+  release();
+  await running;
+
+  assert.deepEqual(storage.subs(), ["sub:sub_kept"]);
+  assert.equal(storage.map.get("sub:sub_kept").expires, refreshed);
+  assert.notEqual(storage.map.get("sub:sub_kept").hash, "stale", "the delivered result is recorded on the current record");
+});
+
+test("subscription ids belong to the grant and ignore how defaults are spelled", async (t) => {
+  const { hub } = world(t);
+  const namespace = { idFromName: () => "events", get: () => ({ fetch: (url: string, init?: RequestInit) => hub.fetch(new Request(url, init)) }) };
+  const subscribe = async (principal: string, args: Record<string, unknown>) => {
+    const handler = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace }, { id: principal, profile: "personal" }), { legacy: "stateless" });
+    const response = await handler.fetch(new Request("https://gateway.test/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "events/subscribe", "Mcp-Name": "tool_result.changed" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "events/subscribe", params: {
+        name: "tool_result.changed", arguments: args, delivery: { mode: "webhook", url: "https://receiver.example.com/hook", secret: SECRET },
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} },
+      } }),
+    }));
+    const text = await response.text();
+    const line = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).at(-1);
+    const message = JSON.parse(line ? line.slice(5) : text);
+    assert.ok(message.result, JSON.stringify(message));
+    return message.result.id as string;
+  };
+  const short = await subscribe("p1", { server: "fxtwitter", tool: "get_post" });
+  assert.equal(await subscribe("p1", { server: "fxtwitter", tool: "get_post", arguments: {}, interval_minutes: 15 }), short);
+  assert.notEqual(await subscribe("p2", { server: "fxtwitter", tool: "get_post" }), short);
+});
