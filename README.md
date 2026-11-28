@@ -124,7 +124,8 @@ curl -s -b <Access session cookie jar> https://mcp-gateway.yulin0629.workers.dev
   -H 'Content-Type: application/json' -d '{"grant": "<id from list_connectors>", "label": "ChatGPT UK", "profile": "all"}'
 ```
 
-A read operation is a `GET`, a write is a `POST`. The answer is `{"ok": true, "value": ...}`, or
+A read operation is a `GET`, a write is a `POST` with a JSON body: a form body is accepted only from the page itself,
+with the gateway's own `Origin`. The answer is `{"ok": true, "value": ...}`, or
 `{"ok": false, "error": "not_found" | "invalid" | "conflict", "message": "..."}` with status 404, 400 or 409.
 When `EventHub` does not answer, a subscription operation fails with `"unavailable"` and status 503, and the page shows
 that section as unreadable instead of empty.

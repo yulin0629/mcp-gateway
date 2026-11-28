@@ -294,9 +294,22 @@ test("the page's form and the script's JSON are one operation: same change, same
   assert.match(html, /role="alert">無法完成「編輯連接器」/);
   assert.ok(html.includes(failure.message.replace(/'/g, "&#39;")) && html.includes('value="Kept &lt;in&gt; the form"'));
   assert.equal((await f.value("list_connectors") as Json[]).find((g) => g.id === a.grant).profile, "work");
-  // A script may also post a form body; without an Origin it is answered in JSON.
-  const scripted = await f.send("/admin/api/revoke_connector", { method: "POST", headers: { ...OWNER, "Content-Type": "application/x-www-form-urlencoded" }, body: `grant=${b.grant}` });
-  assert.deepEqual(await scripted.json(), { ok: true, value: { revoked: b.grant, subscriptionsRemoved: 0 } });
+});
+
+test("a write without an Origin must be JSON: a form body is taken only from the dashboard's own page", async () => {
+  const f = setup();
+  const a = await f.connect("ChatGPT");
+  // A form body is what another site's page can make a browser send without a preflight, so it needs the Origin
+  // header that proves which page sent it. A script has no Origin and sends JSON.
+  for (const path of ["/admin/api/revoke_connector", "/admin/revoke_connector"]) {
+    const refused = await f.send(path, { method: "POST", headers: { ...OWNER, "Content-Type": "application/x-www-form-urlencoded" }, body: `grant=${a.grant}` });
+    assert.equal(refused.status, 403, path);
+    assert.deepEqual([(await refused.json() as Json).ok, (await f.verify(a.access_token)).status], [false, 200], path);
+  }
+  assert.equal((await f.form("set_connector", { grant: a.grant, label: "From the page" })).status, 303, "the page's own form, with its Origin");
+  const scripted = await f.send("/admin/revoke_connector", { method: "POST", headers: { ...OWNER, "Content-Type": "application/json" }, body: JSON.stringify({ grant: a.grant }) });
+  assert.deepEqual(await scripted.json(), { ok: true, value: { revoked: a.grant, subscriptionsRemoved: 0 } });
+  assert.equal((await f.verify(a.access_token)).status, 401);
 });
 
 test("a flow started in another browser: the owner matches the pairing code in the dashboard, and only that browser collects the code", async () => {

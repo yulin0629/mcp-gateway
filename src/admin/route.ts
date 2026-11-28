@@ -6,6 +6,7 @@
 //   GET  /admin/api/<op>     a read operation, JSON
 //   POST /admin/api/<op>     any operation, JSON out; a script (no Origin) or the page's own script
 //   POST /admin/<op>         a write operation from the page's form: 303 back to the page
+// A body is JSON, or a form body with the dashboard's own Origin: a script, which has no Origin, sends JSON.
 import { accessCaller, type AccessEnv } from "../access.ts";
 import { limitedBody } from "../body.ts";
 import { OPS, inputSchema, listServers, parseInput } from "./ops.ts";
@@ -116,8 +117,12 @@ export async function admin(request: Request, ctx: AdminContext, env: AccessEnv)
     const body = await limitedBody(request, MAX_BODY);
     if (body === null) return refuse("invalid", 413, "body: too large");
     const type = request.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
-    if (type === "application/x-www-form-urlencoded") source = new URLSearchParams(body);
-    else if (type === "application/json") {
+    if (type === "application/x-www-form-urlencoded") {
+      // A form body is one that another site's page can make a browser send without a preflight. The Origin header
+      // is what shows the dashboard's own page sent it, so a form body without one is not taken.
+      if (origin === null) return refuse("access_denied", 403, "a form body needs the dashboard's Origin; send application/json");
+      source = new URLSearchParams(body);
+    } else if (type === "application/json") {
       try { source = body === "" ? {} : JSON.parse(body); } catch { source = undefined; }
     } else return refuse("invalid", 415, "Content-Type: application/json or application/x-www-form-urlencoded");
   }
