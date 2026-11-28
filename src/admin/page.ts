@@ -1,7 +1,7 @@
 // The dashboard page: data in, HTML out. No framework, no build step, no inline script; every write is a plain form
 // POST that works without JavaScript. The forms are generated from OPS, one form per write operation, so a form's
 // tool name is unique on the page. A row is not a form: its link reopens the page with that row selected
-// (?grant=<id>), and the section's forms then start from the row's values.
+// (?grant=<id>), and the section's forms then start from the row's values and act on that row only.
 import { escapeHtml as e } from "./html.ts";
 import { OPS } from "./ops.ts";
 import type { AdminOp, Failure, Field, GrantView, IdKind, PendingFlowView, Section, ServerView, SubscriptionView } from "./ops.ts";
@@ -80,9 +80,12 @@ function control(op: AdminOp, field: Field, view: DashboardView, row: Record<str
   const literal = ` autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"`;
   switch (field.kind) {
     case "server": case "grant": case "flow": case "subscription": {
-      const options = choices(view, field.kind).filter((option) => !field.registered || option.row.source === "registered");
-      if (!options.length) return null;
-      const chosen = options.some((option) => option.id === view.selected[field.kind]) ? view.selected[field.kind] : undefined;
+      const offered = choices(view, field.kind).filter((option) => !field.registered || option.row.source === "registered");
+      if (!offered.length) return null;
+      const chosen = offered.some((option) => option.id === view.selected[field.kind]) ? view.selected[field.kind] : undefined;
+      // A form opened for a row holds that row's values, so it offers that row only: otherwise changing the choice
+      // would post one row's values to another. The row's "取消" link is the way to another row.
+      const options = chosen ? offered.filter((option) => option.id === chosen) : offered;
       return `<div class="field">${label}<select id="${id}" name="${field.name}"${required}${described}>${chosen ? "" : `<option value="">請選擇</option>`}${
         options.map((option) => `<option value="${e(option.id)}"${option.id === chosen ? " selected" : ""}>${e(option.label)}</option>`).join("")}</select>${hint}</div>`;
     }
