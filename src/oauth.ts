@@ -1,7 +1,10 @@
 // OAuth state is durable; the MCP transport itself remains stateless.
-import { PROFILES, DEFAULT_PROFILE, parseRegistration, setRegistered, validId, type Backend } from "./backends.ts";
+import { BACKENDS, PROFILES, DEFAULT_PROFILE, parseRegistration, setRegistered, validId, type Backend } from "./backends.ts";
 import { accessCaller, type AccessEnv } from "./access.ts";
 import { limitedBody } from "./body.ts";
+import { configured, listTools, tokenConfigured, type UpstreamEnv } from "./upstream.ts";
+import { fail, ok } from "./admin/ops.ts";
+import type { AdminContext, BackendId, BackendStatus, FlowId, GrantId, GrantView, PendingFlowView, Result, ServerEntry, SubscriptionId, SubscriptionView } from "./admin/ops.ts";
 export const ISSUER = "https://mcp-gateway.yulin0629.workers.dev";
 export const RESOURCE = `${ISSUER}/mcp`;
 // A connector that should act on the owner's machines (shell, servers registered as machines) and nothing else uses this resource
@@ -14,6 +17,11 @@ export function profilesFor(resource: string): string[] {
 }
 function defaultProfile(resource: string): string {
   return resource === MACHINES_RESOURCE ? "machines" : DEFAULT_PROFILE;
+}
+// The profile an approval gives: the chosen one, or the resource's default; undefined when the resource does not carry it.
+function resolveProfile(resource: string, chosen: string | null | undefined): string | undefined {
+  const profile = chosen ?? defaultProfile(resource);
+  return profilesFor(resource).includes(profile) ? profile : undefined;
 }
 export const SCOPE = "mcp";
 const ACCESS_SECONDS = 3600;
@@ -28,6 +36,10 @@ interface Expiring { expires: number }
 interface Client extends Expiring { redirects: string[]; name: string }
 interface Flow extends Expiring {
   client: string; redirect: string; state: string; challenge: string; csrf: string; resource: string;
+  /** Six random digits shown on the consent page and in the dashboard, so the owner can match the two. */
+  pairing?: string;
+  /** What the dashboard decided. The flow's own browser collects the result; until then the flow stays pending. */
+  approved?: { profile: string } | { denied: true };
 }
 // profile is chosen at approval and decides which backends the grant can reach.
 interface Code extends Flow { generation: string; profile: string }
@@ -57,10 +69,19 @@ export interface OAuthStorage extends OAuthTransaction {
   setAlarm(time: number): Promise<void>;
 }
 // OAUTH_GENERATION is stamped on every grant; a new value revokes every grant at once.
-interface AuthEnv extends AccessEnv { OAUTH_GENERATION?: string; OAUTH_STATE?: DurableObjectNamespace }
+interface AuthEnv extends AccessEnv {
+  OAUTH_GENERATION?: string; OAUTH_STATE?: DurableObjectNamespace;
+  /** Where the dashboard reads and deletes event subscriptions. */
+  EVENT_HUB?: DurableObjectNamespace;
+  /** An Origin Trial token for WebMCP, sent with the dashboard page when set. */
+  WEBMCP_ORIGIN_TRIAL?: string;
+}
 
 function random(): string {
   return base64(crypto.getRandomValues(new Uint8Array(32)));
+}
+function pairingCode(): string {
+  return String(crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000).padStart(6, "0");
 }
 function base64(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -300,7 +321,7 @@ export class OAuthState {
     const id = random();
     const csrf = random();
     await this.storage.put<Flow>(`flow:${id}`, { client: clientId, redirect, state: params.get("state") ?? "", challenge,
-      csrf: await digest(csrf), resource, expires: Date.now() + FLOW_MS });
+      csrf: await digest(csrf), resource, pairing: pairingCode(), expires: Date.now() + FLOW_MS });
     // The approval itself is behind Cloudflare Access, so the link may pass through its login first.
     return page(`<h1>授權 MCP Gateway</h1><p>應用程式：${escape(client.name)}（${escape(new URL(redirect).origin)}）</p>
       <p>允許這個應用程式經閘道使用 MCP 工具。核准前要先用 Cloudflare Access 登入。</p>
@@ -366,8 +387,9 @@ export class OAuthState {
       const value = await store.get<Flow>(`flow:${id}`);
       if (!live(value) || (csrfHash !== null && value.csrf !== csrfHash)) return undefined;
       const resource = value.resource ?? RESOURCE; // flows from before /machines/mcp existed
-      profile = chosen ?? defaultProfile(resource);
-      if (!denied && !profilesFor(resource).includes(profile)) return undefined;
+      const resolved = resolveProfile(resource, chosen);
+      if (!denied && !resolved) return undefined;
+      profile = resolved ?? "";
       const client = await store.get<Client>(`client:${value.client}`);
       if (!live(client)) return undefined;
       if (!denied) await store.put(`client:${value.client}`, { ...client, expires: Number.MAX_SAFE_INTEGER });
@@ -386,34 +408,188 @@ export class OAuthState {
   // A server registers itself: PUT /backends/<id> with its URL and token, DELETE to remove it, GET /backends
   // to list (without tokens). Behind the same Access app as /oauth/approve, and only for scripts (no Origin).
   // The owner or a server with the registration service token; only the owner approves grants.
+  // These routes and the dashboard's server operations are the same registry methods below.
   private async backends(request: Request, path: string): Promise<Response> {
     if (!await accessCaller(request, this.env)) return error("access_denied", 403);
     if (request.headers.get("Origin") !== null) return error("invalid_request", 403);
     if (path === "/backends") {
       if (request.method !== "GET") return error("invalid_request", 405);
-      const list = [...(await this.storage.list<Backend>({ prefix: "backend:" })).values()];
-      return json(list.map(({ token: _, ...backend }) => backend));
+      return json((await this.servers()).filter((server) => server.source === "registered"));
     }
     const id = path.slice("/backends/".length);
     if (request.method === "DELETE") {
-      const removed = await this.storage.transaction(async (store) => {
-        if (!validId(id) || !await store.get(`backend:${id}`)) return false;
-        await store.delete(`backend:${id}`);
-        return true;
-      });
-      return removed ? json({ removed: id }) : error("not_found", 404);
+      const removed = await this.removeServer(id);
+      return removed.ok ? json(removed.value) : error("not_found", 404);
     }
     if (request.method !== "PUT") return error("invalid_request", 405);
-    const backend = parseRegistration(id, JSON.parse(await request.text()));
-    if (typeof backend === "string") return json({ error: "invalid_request", error_description: backend }, 400);
-    // debt: ceiling: 50 registered backends; upgrade: raise it with a paged registry read.
-    const saved = await this.storage.transaction(async (store) => {
-      if (!await store.get(`backend:${id}`) && (await store.list({ prefix: "backend:" })).size >= 50) return false;
-      await store.put(`backend:${id}`, backend);
-      return true;
+    const saved = await this.putServer(id, JSON.parse(await request.text()));
+    if (!saved.ok) return saved.error === "conflict" ? error("temporarily_unavailable", 503) : json({ error: "invalid_request", error_description: saved.message }, 400);
+    return json({ registered: id, profiles: saved.value.profiles });
+  }
+
+  // ---- The records behind the admin operations (src/admin/ops.ts). No check of the caller here: the admin
+  // dispatcher and the /backends route above do that before they call in. ----
+
+  private adminContext(): AdminContext {
+    return {
+      origin: ISSUER,
+      originTrial: this.env.WEBMCP_ORIGIN_TRIAL,
+      grants: { list: () => this.grants(), update: (id, change) => this.updateGrant(id, change), revoke: (id) => this.revokeGrant(id) },
+      flows: { listPending: () => this.pendingFlows(), approve: (id, profile) => this.decide(id, { profile }), deny: (id) => this.decide(id, { denied: true }) },
+      registry: { list: () => this.servers(), put: (id, registration) => this.putServer(id, registration), remove: (id) => this.removeServer(id) },
+      hub: {
+        list: async () => ((await this.hub("/list", {}))?.subscriptions ?? []) as SubscriptionView[],
+        remove: async (id: SubscriptionId) => (await this.hub("/unsubscribe", { id }))?.removed === true ? ok({ removed: id }) : fail("not_found", "subscription: no such subscription"),
+      },
+      probe: (id, options) => this.probe(id, options),
+    };
+  }
+
+  private grantView(id: string, family: Family, client: Client | undefined): GrantView {
+    const resource = family.resource ?? RESOURCE;
+    const active = family.refreshed ?? family.created;
+    return {
+      id: id as GrantId, tag: family.tag ?? clientTag(client?.redirects[0]), clientName: client?.name ?? "MCP client",
+      ...(family.label ? { label: family.label } : {}), resource: new URL(resource).pathname, profile: family.profile, allowedProfiles: profilesFor(resource),
+      ...(family.created ? { approvedAt: family.created } : {}), ...(active ? { lastActiveAt: active } : {}), expiresAt: family.expires,
+      // The same conditions /internal/verify refuses a token for.
+      revoked: family.revoked || family.generation !== this.env.OAUTH_GENERATION || !profilesFor(resource).includes(family.profile),
+    };
+  }
+
+  // debt: ceiling: tens of grants, one storage read per grant for its client's name; upgrade: keep the name on the family.
+  private async grants(): Promise<GrantView[]> {
+    const views: GrantView[] = [];
+    for (const [key, family] of await this.storage.list<Family>({ prefix: "family:" })) {
+      if (live(family)) views.push(this.grantView(key.slice("family:".length), family, await this.storage.get<Client>(`client:${family.client}`)));
+    }
+    return views.sort((a, b) => Number(a.revoked) - Number(b.revoked) || (b.approvedAt ?? 0) - (a.approvedAt ?? 0));
+  }
+
+  private updateGrant(id: GrantId, change: { label?: string; profile?: string }): Promise<Result<GrantView>> {
+    return this.storage.transaction(async (store) => {
+      const family = await store.get<Family>(`family:${id}`);
+      if (!live(family)) return fail("not_found", "grant: no such connector");
+      const client = await store.get<Client>(`client:${family.client}`);
+      if (this.grantView(id, family, client).revoked) return fail("conflict", "grant: the connector is revoked");
+      const allowed = profilesFor(family.resource ?? RESOURCE);
+      if (change.profile !== undefined && !allowed.includes(change.profile)) return fail("invalid", `profile: this connector's resource carries ${allowed.join(", ")}`);
+      const next: Family = { ...family, ...(change.profile !== undefined ? { profile: change.profile } : {}) };
+      if (change.label !== undefined) {
+        const label = change.label.trim();
+        if (label) next.label = label; else delete next.label;
+      }
+      await store.put(`family:${id}`, next);
+      return ok(this.grantView(id, next, client));
     });
-    if (!saved) return error("temporarily_unavailable", 503);
-    return json({ registered: id, profiles: backend.profiles });
+  }
+
+  private revokeGrant(id: GrantId): Promise<Result<{ revoked: GrantId }>> {
+    return this.storage.transaction(async (store) => {
+      const family = await store.get<Family>(`family:${id}`);
+      if (!live(family)) return fail("not_found", "grant: no such connector");
+      if (!family.revoked) await store.put(`family:${id}`, { ...family, revoked: true });
+      return ok({ revoked: id });
+    });
+  }
+
+  private flowView(id: string, flow: Flow, client: Client): PendingFlowView {
+    const resource = flow.resource ?? RESOURCE;
+    return {
+      id: id as FlowId, pairingCode: flow.pairing ?? "", tag: clientTag(flow.redirect), clientName: client.name, redirectOrigin: new URL(flow.redirect).origin,
+      resource: new URL(resource).pathname, allowedProfiles: profilesFor(resource), defaultProfile: defaultProfile(resource),
+      startedAt: flow.expires - FLOW_MS, expiresAt: flow.expires,
+      ...(!flow.approved ? {} : "denied" in flow.approved ? { decision: "denied" as const } : { decision: "approved" as const, profile: flow.approved.profile }),
+    };
+  }
+
+  // Anyone may start a flow (registration is open), so this list can hold requests the owner did not make.
+  private async pendingFlows(): Promise<PendingFlowView[]> {
+    const views: PendingFlowView[] = [];
+    for (const [key, flow] of await this.storage.list<Flow>({ prefix: "flow:" })) {
+      const client = live(flow) ? await this.storage.get<Client>(`client:${flow.client}`) : undefined;
+      if (live(flow) && live(client)) views.push(this.flowView(key.slice("flow:".length), flow, client));
+    }
+    return views.sort((a, b) => b.startedAt - a.startedAt);
+  }
+
+  // The dashboard's decision is recorded on the flow; it issues nothing. The code is issued by finish() when the
+  // flow's own browser collects it, so approving here never hands a code to a browser that did not start the flow.
+  private decide(id: FlowId, decision: { profile?: string } | { denied: true }): Promise<Result<PendingFlowView>> {
+    return this.storage.transaction(async (store) => {
+      const flow = await store.get<Flow>(`flow:${id}`);
+      const client = live(flow) ? await store.get<Client>(`client:${flow.client}`) : undefined;
+      if (!live(flow) || !live(client)) return fail("not_found", "flow: expired or already completed");
+      const resource = flow.resource ?? RESOURCE;
+      const profile = "denied" in decision ? undefined : resolveProfile(resource, decision.profile);
+      if (!("denied" in decision) && !profile) return fail("invalid", `profile: this request's resource carries ${profilesFor(resource).join(", ")}`);
+      const next: Flow = { ...flow, approved: profile ? { profile } : { denied: true } };
+      await store.put(`flow:${id}`, next);
+      return ok(this.flowView(id, next, client));
+    });
+  }
+
+  private serverEntry(backend: Backend, source: ServerEntry["source"]): ServerEntry {
+    return {
+      id: backend.id as BackendId, source, title: backend.title, summary: backend.summary, profiles: backend.profiles,
+      ...(backend.notes ? { notes: backend.notes } : {}), ...(source === "registered" && backend.url ? { url: backend.url } : {}),
+      ...(backend.callTimeoutMs ? { callTimeoutMs: backend.callTimeoutMs } : {}), watchable: backend.watchable !== false,
+      tokenConfigured: tokenConfigured(this.env as unknown as UpstreamEnv, backend),
+    };
+  }
+
+  // A stored id that has since become built in is hidden: the built-in one wins (see setRegistered).
+  private async servers(): Promise<ServerEntry[]> {
+    const registered = [...(await this.storage.list<Backend>({ prefix: "backend:" })).values()].filter((b) => !BACKENDS.some((builtin) => builtin.id === b.id));
+    return [...BACKENDS.map((b) => this.serverEntry(b, "built-in")), ...registered.map((b) => this.serverEntry(b, "registered"))];
+  }
+
+  private putServer(id: string, registration: unknown): Promise<Result<ServerEntry>> {
+    return this.storage.transaction(async (store) => {
+      const existing = validId(id) ? await store.get<Backend>(`backend:${id}`) : undefined;
+      let body = registration;
+      if (existing && registration && typeof registration === "object" && !Array.isArray(registration) && (registration as { token?: unknown }).token === undefined) {
+        // Without a token the stored one stays, but only for the URL it was given for. Otherwise whoever may
+        // register could point an existing backend at another host and have its token sent there.
+        let href: string | undefined;
+        try { href = new URL(String((registration as { url?: unknown }).url)).href; } catch { /* parseRegistration reports it */ }
+        if (href !== existing.url) return fail("invalid", "token: required when the url changes");
+        body = { ...registration, token: existing.token };
+      }
+      const backend = parseRegistration(id, body);
+      if (typeof backend === "string") return fail("invalid", backend);
+      // debt: ceiling: 50 registered backends; upgrade: raise it with a paged registry read.
+      if (!existing && (await store.list({ prefix: "backend:" })).size >= 50) return fail("conflict", "at most 50 registered servers");
+      await store.put(`backend:${id}`, backend);
+      return ok(this.serverEntry(backend, "registered"));
+    });
+  }
+
+  private removeServer(id: string): Promise<Result<{ removed: string }>> {
+    return this.storage.transaction(async (store) => {
+      if (!validId(id) || !await store.get(`backend:${id}`)) return fail("not_found", BACKENDS.some((b) => b.id === id) ? "server: built in, not removable" : "server: not registered");
+      await store.delete(`backend:${id}`);
+      return ok({ removed: id });
+    });
+  }
+
+  private async probe(id: BackendId, options?: { fresh?: boolean }): Promise<Result<BackendStatus>> {
+    const backend = BACKENDS.find((b) => b.id === id) ?? await this.storage.get<Backend>(`backend:${id}`);
+    if (!backend) return fail("not_found", "server: no such server");
+    const env = this.env as unknown as UpstreamEnv;
+    if (!configured(env, backend)) return ok({ state: "error", error: "not configured on the gateway" });
+    try {
+      return ok({ state: "reachable", tools: (await listTools(env, backend, options?.fresh)).length });
+    } catch (err) {
+      return ok({ state: "error", error: err instanceof Error ? err.message : "unavailable" });
+    }
+  }
+
+  private async hub(path: string, body: unknown): Promise<Record<string, unknown> | undefined> {
+    const namespace = this.env.EVENT_HUB;
+    if (!namespace) return undefined;
+    const response = await namespace.get(namespace.idFromName("events")).fetch(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) });
+    return await response.json() as Record<string, unknown>;
   }
 
   private async token(request: Request): Promise<Response> {

@@ -180,6 +180,31 @@ interface Subscription {
   hash: string; intervalMs: number; nextRun: number; expires: number;
   lastDeliveryAt?: string; lastError?: DeliveryError | null; failedSince?: string;
 }
+/** A subscription as the admin dashboard lists it: without the signing secret, and only the origin of the callback. */
+export interface SubscriptionInfo {
+  id: string;
+  /** The id of the grant that subscribed. */
+  grant: string;
+  profile: string;
+  server: string;
+  tool: string;
+  arguments: Record<string, unknown>;
+  callbackOrigin: string;
+  intervalMinutes: number;
+  nextRunAt: number;
+  expiresAt: number;
+  lastDeliveryAt?: string;
+  lastError?: string;
+  failedSince?: string;
+}
+function info(sub: Subscription): SubscriptionInfo {
+  return {
+    id: sub.id, grant: sub.principal, profile: sub.profile, server: sub.args.server, tool: sub.args.tool, arguments: sub.args.arguments,
+    callbackOrigin: validCallback(sub.url)?.origin ?? "", intervalMinutes: Math.round(sub.intervalMs / 60_000), nextRunAt: sub.nextRun, expiresAt: sub.expires,
+    ...(sub.lastDeliveryAt ? { lastDeliveryAt: sub.lastDeliveryAt } : {}), ...(sub.lastError ? { lastError: sub.lastError } : {}),
+    ...(sub.failedSince ? { failedSince: sub.failedSince } : {}),
+  };
+}
 interface HubStorage {
   get<T>(key: string): Promise<T | undefined>;
   put<T>(key: string, value: T): Promise<void>;
@@ -200,8 +225,12 @@ export class EventHub {
     const body = await request.json() as Record<string, unknown>;
     if (path === "/subscribe") return Response.json(await this.subscribe(body as unknown as SubscribeInput));
     if (path === "/unsubscribe") {
-      await this.storage.delete(`sub:${String(body.id)}`);
-      return Response.json({});
+      return Response.json({ removed: await this.storage.delete(`sub:${String(body.id)}`) === true });
+    }
+    // For the admin dashboard, which reads and deletes subscriptions here instead of keeping a copy.
+    if (path === "/list") {
+      const live = [...(await this.storage.list<Subscription>({ prefix: "sub:" })).values()].filter((sub) => sub.expires > Date.now());
+      return Response.json({ subscriptions: live.map(info) });
     }
     return new Response(null, { status: 404 });
   }
