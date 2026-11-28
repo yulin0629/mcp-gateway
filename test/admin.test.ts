@@ -449,7 +449,7 @@ test("the page: every write operation is one form and one tool, generated from t
   const style = /<style>([\s\S]*?)<\/style>/.exec(html)![1];
   const hash = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(style))).toString("base64");
   assert.equal(csp, `default-src 'none'; script-src 'self'; style-src 'sha256-${hash}'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; require-trusted-types-for 'script'`);
-  assert.deepEqual(html.match(/<script[^>]*>/g), [`<script src="/admin/webmcp.js" defer>`]);
+  assert.deepEqual(html.match(/<script[^>]*>/gi), [`<script src="/admin/webmcp.js" defer>`]);
   assert.ok(!/\son[a-z]+=/.test(html) && !/\sstyle=/.test(html) && (html.match(/<style>/g) ?? []).length === 1);
   assert.equal(response.headers.get("Origin-Trial"), "trial-token-from-the-environment");
   assert.equal((await setup().page()).response.headers.get("Origin-Trial"), null);
