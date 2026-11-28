@@ -18,7 +18,8 @@ for shell on the owner's machines (see below).
   cursor is the result hash) or webhook (signed with Standard Webhooks, checked on a Durable Object alarm).
   The whole result is compared, so a tool whose output carries live counters (Reddit scores) fires on
   almost every check. Revoking a grant from the admin dashboard, or changing its profile there, deletes its
-  webhook subscriptions at once. A grant that ends another way (refresh token replay, a new `OAUTH_GENERATION`,
+  webhook subscriptions at once (one that is being created at that moment can survive: it shows in the dashboard's
+  subscription list, where it can be deleted). A grant that ends another way (refresh token replay, a new `OAUTH_GENERATION`,
   `/oauth/revoke`, expiry) leaves them running until they expire (at most 24 hours).
 - **A failing backend is skipped.** Its tool list is retried once a minute (6 s limit); the other
   backends keep working and `search_tools` reports it as unavailable.
