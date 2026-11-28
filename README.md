@@ -30,7 +30,7 @@ for shell on the owner's machines (see below).
 |---|---|
 | `personal` (default) | fxtwitter, reddit, discord, threads, facebook, agentmemory |
 | `work` | azure-boards (company project data) |
-| `machines` | devspace-m2, devspace-m4, devspace-mbp, devspace-oracle (shell on the owner's machines); only on `/machines/mcp` |
+| `machines` | devspace-m2, devspace-m4, devspace-mbp, devspace-oracle (shell on the owner's machines) and servers registered with `"profiles": ["machines"]`; only on `/machines/mcp` |
 | `all` | every backend, the machines included |
 
 The profile is chosen when an authorization is approved and stays with that grant.
@@ -39,7 +39,7 @@ The four `devspace-*` backends are DevSpace on the owner's machines. They run sh
 owner's permissions, so a `machines` or `all` grant can run commands on all four machines. One connector per account is enough: approve it as `all`. The `all` connector also reads
 untrusted web text (Reddit, X, Threads, Facebook, Discord), so what stands between that text and a shell
 command is the client asking before each `call_write_tool` call (it is marked `destructiveHint: true`);
-do not let a client run it without asking. A connector that should have shell and nothing else uses
+do not let a client run it without asking. A connector that should act on the owner's machines and nothing else uses
 `/machines/mcp`: a grant there is always `machines`, and a grant on `/mcp` never is. The binding lives in `profilesFor()` in `src/oauth.ts` and `visible()` in
 `src/backends.ts`.
 
@@ -71,8 +71,9 @@ curl -s -X PUT https://mcp-gateway.yulin0629.workers.dev/backends/<id> \
        "profiles": ["personal"], "notes": "guidance for its skill", "callTimeoutMs": 25000, "watchable": true}'
 ```
 
-`url` and `token` are required; `profiles` defaults to `personal` (`all` reaches every backend anyway). The
-same request again replaces the entry; `DELETE /backends/<id>` removes it; `GET /backends` lists them without
+`url` and `token` are required; `profiles` defaults to `personal` (`all` reaches every backend anyway). The body
+is at most 8 KB: a token up to 2048 characters, `title` and `summary` one line each, `notes` up to 1500 characters. The
+same request again replaces the entry; `DELETE /backends/<id>` removes it (404 if it is not registered); `GET /backends` lists them without
 tokens. The owner's Access session cookie (`-b <cookie jar>`) works in place of the two headers. Whoever holds
 the service token can register, replace or remove a backend in any profile, so it stays on the owner's
 machines; it cannot approve a grant. Every isolate reloads the list within 30 s. Registered backends and

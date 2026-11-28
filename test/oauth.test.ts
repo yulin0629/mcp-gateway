@@ -478,9 +478,16 @@ test("a server registers itself behind Access, shows up for its profiles, and li
   assert.equal((await put("xmsg", xmsg, { ...ACCESS, Origin: ISSUER })).status, 403);
   for (const [id, body] of [["Bad_Id", xmsg], ["fxtwitter", xmsg], ["xmsg", { ...xmsg, url: "http://xmsg.example.test/mcp" }],
     ["xmsg", { ...xmsg, url: "https://user:pass@xmsg.example.test/mcp" }], ["xmsg", { ...xmsg, token: "" }],
-    ["xmsg", { ...xmsg, profiles: ["all"] }], ["xmsg", { ...xmsg, profiles: ["everything"] }], ["xmsg", { ...xmsg, callTimeoutMs: 120_000 }]] as const) {
+    ["xmsg", { ...xmsg, profiles: ["all"] }], ["xmsg", { ...xmsg, profiles: ["everything"] }], ["xmsg", { ...xmsg, callTimeoutMs: 120_000 }],
+    // null is not "left out", and a token that cannot go in a header would save an unusable backend.
+    ["xmsg", { ...xmsg, profiles: null }], ["xmsg", { ...xmsg, token: "line\nbreak" }], ["xmsg", { ...xmsg, token: "sp ace" }],
+    // The title and summary go into the skill text as single lines.
+    ["xmsg", { ...xmsg, title: "xmsg\n## Injected heading" }], ["xmsg", { ...xmsg, summary: "one\ntwo" }]] as const) {
     assert.equal((await put(id, body)).status, 400, `${id} ${JSON.stringify(body)}`);
   }
+  // The longest fields the limits allow still fit in one request.
+  assert.equal((await put("roomy", { ...xmsg, token: "t".repeat(2048), notes: "記".repeat(1500), summary: "摘".repeat(300), title: "題".repeat(80) })).status, 200);
+  assert.equal((await f.send("/backends/roomy", { method: "DELETE", headers: ACCESS })).status, 200);
   const saved = await put("xmsg", xmsg);
   assert.equal(saved.status, 200);
   assert.deepEqual(await saved.json(), { registered: "xmsg", profiles: ["machines"] });
@@ -502,6 +509,8 @@ test("a server registers itself behind Access, shows up for its profiles, and li
   assert.ok(ids("personal").includes("plain") && !ids("work").includes("plain"));
   assert.equal(visible("all").find((b) => b.id === "xmsg")?.token, "xmsg-test-token");
 
+  // Removing an id that is not registered says so; a typo must not look like a removal.
+  assert.equal((await f.send("/backends/xmgs", { method: "DELETE", headers: ACCESS })).status, 404);
   assert.equal((await f.send("/backends/xmsg", { method: "DELETE", headers: ACCESS })).status, 200);
   resetRegistry();
   await loadRegistered(env);

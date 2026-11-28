@@ -28,7 +28,7 @@ export interface Backend {
   watchable?: boolean;
 }
 
-// "machines" is DevSpace only, for a connector that should have shell and nothing else. "all" reaches every
+// "machines" is for what acts on the owner's machines: DevSpace (shell) and servers registered into it. "all" reaches every
 // backend, shell included: the owner's clients approve each call_write_tool call (destructiveHint true).
 export const PROFILES = ["personal", "work", "machines", "all"];
 export const DEFAULT_PROFILE = "personal";
@@ -133,7 +133,8 @@ export const BACKENDS: Backend[] = [
 
 // Registered backends, as last loaded from storage by loadRegistered() in oauth.ts.
 let registered: Backend[] = [];
-export function setRegistered(list: Backend[]): void { registered = list; }
+// A stored id that has since become built in (a server moved into BACKENDS) is dropped: the built-in one wins.
+export function setRegistered(list: Backend[]): void { registered = list.filter((b) => !BACKENDS.some((builtin) => builtin.id === b.id)); }
 
 // "all" is every backend, the machines included, so one connector per account is enough.
 export function visible(profile: string): Backend[] {
@@ -148,12 +149,16 @@ export function parseRegistration(id: string, body: unknown): Backend | string {
   if (!body || typeof body !== "object" || Array.isArray(body)) return "body: a JSON object";
   const b = body as Record<string, unknown>;
   const str = (key: string, max: number) => b[key] === undefined || (typeof b[key] === "string" && (b[key] as string).length <= max);
+  // The title and summary become single lines of the backend's skill; a line break there could add headings to it.
+  const line = (key: string, max: number) => str(key, max) && !/[\x00-\x1f]/.test((b[key] as string | undefined) ?? "");
   let url: URL;
   try { url = new URL(typeof b.url === "string" && b.url.length <= 512 ? b.url : ""); } catch { return "url: an https URL"; }
   if (url.protocol !== "https:" || url.username || url.password) return "url: an https URL without credentials";
-  if (typeof b.token !== "string" || !b.token || b.token.length > 4096) return "token: the Bearer token the gateway sends";
-  if (!str("title", 80) || !str("summary", 300) || !str("notes", 2000)) return "title, summary, notes: strings (80, 300, 2000 characters)";
-  const profiles = b.profiles ?? [DEFAULT_PROFILE];
+  // Printable ASCII without spaces: anything else cannot be sent in the Authorization header.
+  if (typeof b.token !== "string" || !/^[\x21-\x7e]{1,2048}$/.test(b.token)) return "token: the Bearer token the gateway sends";
+  // These limits keep the longest registration inside the 8 KB body limit.
+  if (!line("title", 80) || !line("summary", 300) || !str("notes", 1500)) return "title, summary: one line each (80, 300 characters); notes: 1500 characters";
+  const profiles = b.profiles === undefined ? [DEFAULT_PROFILE] : b.profiles;
   if (!Array.isArray(profiles) || !profiles.every((p) => typeof p === "string" && PROFILES.includes(p) && p !== "all")) {
     return `profiles: some of ${PROFILES.filter((p) => p !== "all").join(", ")}`;
   }
@@ -162,7 +167,7 @@ export function parseRegistration(id: string, body: unknown): Backend | string {
   }
   if (b.watchable !== undefined && typeof b.watchable !== "boolean") return "watchable: true or false";
   return {
-    id, title: (b.title as string | undefined) ?? id, summary: (b.summary as string | undefined) ?? "", url: url.href, token: b.token,
+    id, title: (b.title as string | undefined) || id, summary: (b.summary as string | undefined) ?? "", url: url.href, token: b.token,
     profiles: [...new Set(profiles as string[])],
     ...(b.notes ? { notes: b.notes as string } : {}),
     ...(b.callTimeoutMs ? { callTimeoutMs: b.callTimeoutMs as number } : {}),

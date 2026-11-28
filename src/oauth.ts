@@ -3,7 +3,7 @@ import { PROFILES, DEFAULT_PROFILE, parseRegistration, setRegistered, type Backe
 import { accessCaller, type AccessEnv } from "./access.ts";
 export const ISSUER = "https://mcp-gateway.yulin0629.workers.dev";
 export const RESOURCE = `${ISSUER}/mcp`;
-// A connector that should have shell on the owner's machines and nothing else uses this resource
+// A connector that should act on the owner's machines (shell, servers registered as machines) and nothing else uses this resource
 // (claude.ai refuses a second connector with the same URL). On the main resource, "all" also reaches the machines.
 export const MACHINES_RESOURCE = `${ISSUER}/machines/mcp`;
 const RESOURCES = [RESOURCE, MACHINES_RESOURCE];
@@ -370,8 +370,12 @@ export class OAuthState {
     }
     const id = path.slice("/backends/".length);
     if (request.method === "DELETE") {
-      await this.storage.delete(`backend:${id}`);
-      return json({ removed: id });
+      const removed = await this.storage.transaction(async (store) => {
+        if (!await store.get(`backend:${id}`)) return false;
+        await store.delete(`backend:${id}`);
+        return true;
+      });
+      return removed ? json({ removed: id }) : error("not_found", 404);
     }
     if (request.method !== "PUT") return error("invalid_request", 405);
     const backend = parseRegistration(id, JSON.parse(await request.text()));
