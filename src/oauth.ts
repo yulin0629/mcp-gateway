@@ -2,11 +2,11 @@
 import { PROFILES, DEFAULT_PROFILE } from "./backends.ts";
 export const ISSUER = "https://mcp-gateway.yulin0629.workers.dev";
 export const RESOURCE = `${ISSUER}/mcp`;
-// Shell on the owner's machines is a resource of its own, so a client holds it as a separate connector
-// (claude.ai refuses a second connector with the same URL) with its own approval switch.
+// A connector that should have shell on the owner's machines and nothing else uses this resource
+// (claude.ai refuses a second connector with the same URL). On the main resource, "all" also reaches the machines.
 export const MACHINES_RESOURCE = `${ISSUER}/machines/mcp`;
 const RESOURCES = [RESOURCE, MACHINES_RESOURCE];
-// The machines resource only ever carries the machines profile, and the main resource never does.
+// The machines resource only ever carries the machines profile, and the main resource never carries it.
 export function profilesFor(resource: string): string[] {
   return resource === MACHINES_RESOURCE ? ["machines"] : PROFILES.filter((p) => p !== "machines");
 }
@@ -255,7 +255,8 @@ export class OAuthState {
     await this.storage.put<Flow>(`flow:${id}`, { client: clientId, redirect, state: params.get("state") ?? "", challenge,
       csrf: await digest(csrf), resource, expires: Date.now() + FLOW_MS });
     const options = profilesFor(resource).map((p) => `<option value="${p}"${p === defaultProfile(resource) ? " selected" : ""}>${p}</option>`).join("");
-    const shell = resource === MACHINES_RESOURCE ? "<p><strong>這個連接器能在你的機器上讀寫檔案、執行指令。</strong></p>" : "";
+    const shell = resource === MACHINES_RESOURCE ? "<p><strong>這個連接器能在你的機器上讀寫檔案、執行指令。</strong></p>"
+      : "<p><strong>選 all 時，這個連接器也能在你的機器上讀寫檔案、執行指令。</strong></p>";
     return new Response(`<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>授權 MCP Gateway</title>
       <h1>授權 MCP Gateway</h1><p>應用程式：${escape(client.name)}（${escape(new URL(redirect).origin)}）</p>
       <p>允許這個應用程式經閘道使用所選工具組裡的 MCP 工具。</p>${shell}

@@ -31,17 +31,19 @@ for shell on the owner's machines (see below).
 | `personal` (default) | fxtwitter, reddit, discord, threads, facebook, agentmemory |
 | `work` | azure-boards (company project data) |
 | `machines` | devspace-m2, devspace-m4, devspace-mbp, devspace-oracle (shell on the owner's machines); only on `/machines/mcp` |
-| `all` | every backend except the machines; also what the static gateway token gets |
+| `all` | every backend, the machines included; also what the static gateway token gets |
 
 The profile is chosen when an authorization is approved and stays with that grant.
 
 The four `devspace-*` backends are DevSpace on the owner's machines. They run shell commands with the
-owner's permissions, so a `machines` grant can run commands on all four machines. They sit on their own
-OAuth resource, `/machines/mcp`: a grant there is always `machines`, a grant on `/mcp` never is, and the
-static gateway token does not open `/machines/mcp`. So a grant approved for something else never picks up
-shell access, and a client adds the machines as a second connector (claude.ai refuses two connectors with
-the same URL) with its own approval switch, apart from the connector that reads untrusted web text
-(Reddit, X, Threads, Facebook, Discord). The binding lives in `profilesFor()` in `src/oauth.ts`.
+owner's permissions, so a `machines` or `all` grant, and the static gateway token, can run commands on all
+four machines. One connector per account is enough: approve it as `all`. The `all` connector also reads
+untrusted web text (Reddit, X, Threads, Facebook, Discord), so what stands between that text and a shell
+command is the client asking before each `call_write_tool` call (it is marked `destructiveHint: true`);
+do not let a client run it without asking. A connector that should have shell and nothing else uses
+`/machines/mcp`: a grant there is always `machines`, a grant on `/mcp` never is, and the static gateway
+token does not open it. The binding lives in `profilesFor()` in `src/oauth.ts` and `visible()` in
+`src/backends.ts`.
 
 Through the gateway DevSpace loses two things: its `initialize` instructions (the essentials are in each
 backend's notes, which end up in its skill) and its UI panel (`_meta.ui.resourceUri`, the workspace and diff
