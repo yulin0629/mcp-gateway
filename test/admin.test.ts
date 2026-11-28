@@ -514,3 +514,18 @@ test("a form opened for a row offers only that row, and a row's link names it in
   const odd = await named.connect("a <b> & </b> c");
   assert.ok((await named.page()).html.includes(`選取<span class="visually-hidden">：a &lt;b&gt; &amp; &lt;/b&gt; c（${odd.grant.slice(0, 6)}）</span>`));
 });
+
+test("a pairing code is drawn evenly: a draw above the last whole million is thrown away", async (t) => {
+  const f = setup();
+  const client = await f.register();
+  const real = crypto.getRandomValues.bind(crypto);
+  // 2^32 is not a multiple of 10^6: 4,294,000,000 and above would make the codes below 967,296 more likely.
+  const draws = [0xffff_ffff, 4_294_000_000, 123_456];
+  t.mock.method(crypto, "getRandomValues", (array: ArrayBufferView) => {
+    if (!(array instanceof Uint32Array) || !draws.length) return real(array as Uint8Array);
+    array[0] = draws.shift()!;
+    return array;
+  });
+  assert.match((await f.begin(client)).html, /配對碼：<strong>123 456<\/strong>/);
+  assert.equal(draws.length, 0);
+});

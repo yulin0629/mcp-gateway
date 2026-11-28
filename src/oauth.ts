@@ -82,7 +82,11 @@ function random(): string {
   return base64(crypto.getRandomValues(new Uint8Array(32)));
 }
 function pairingCode(): string {
-  return String(crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000).padStart(6, "0");
+  // 2^32 is not a multiple of 10^6, so a plain remainder would favour the low codes: draw again above the last whole million.
+  const limit = Math.floor(2 ** 32 / 1_000_000) * 1_000_000;
+  const draw = new Uint32Array(1);
+  do crypto.getRandomValues(draw); while (draw[0] >= limit);
+  return String(draw[0] % 1_000_000).padStart(6, "0");
 }
 function base64(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
