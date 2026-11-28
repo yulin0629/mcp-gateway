@@ -31,18 +31,16 @@ for shell on the owner's machines (see below).
 | `personal` (default) | fxtwitter, reddit, discord, threads, facebook, agentmemory |
 | `work` | azure-boards (company project data) |
 | `machines` | devspace-m2, devspace-m4, devspace-mbp, devspace-oracle (shell on the owner's machines); only on `/machines/mcp` |
-| `all` | every backend, the machines included; also what the static gateway token gets |
+| `all` | every backend, the machines included |
 
 The profile is chosen when an authorization is approved and stays with that grant.
 
 The four `devspace-*` backends are DevSpace on the owner's machines. They run shell commands with the
-owner's permissions, so a `machines` or `all` grant, and the static gateway token, can run commands on all
-four machines. One connector per account is enough: approve it as `all`. The `all` connector also reads
+owner's permissions, so a `machines` or `all` grant can run commands on all four machines. One connector per account is enough: approve it as `all`. The `all` connector also reads
 untrusted web text (Reddit, X, Threads, Facebook, Discord), so what stands between that text and a shell
 command is the client asking before each `call_write_tool` call (it is marked `destructiveHint: true`);
 do not let a client run it without asking. A connector that should have shell and nothing else uses
-`/machines/mcp`: a grant there is always `machines`, a grant on `/mcp` never is, and the static gateway
-token does not open it. The binding lives in `profilesFor()` in `src/oauth.ts` and `visible()` in
+`/machines/mcp`: a grant there is always `machines`, and a grant on `/mcp` never is. The binding lives in `profilesFor()` in `src/oauth.ts` and `visible()` in
 `src/backends.ts`.
 
 Through the gateway DevSpace loses two things: its `initialize` instructions (the essentials are in each
@@ -78,28 +76,35 @@ refuses it and events cannot watch it.
 
 ## Authorization
 
-- Static Bearer: Worker secret `MCP_BEARER_TOKEN` (owner, profile `all`, `/mcp` only).
+Every client authenticates with an OAuth access token; there is no static token.
+
 - OAuth: DCR + PKCE S256, state in the `OAuthState` Durable Object. Accepted callbacks: ChatGPT,
   Claude (`claude.ai` and `claude.com`), Grok, Gemini (six user-bound `oauth-redirect*.googleusercontent.com`
   callbacks in one registration, so a registration may carry up to 8). Refused registrations are logged
   (`wrangler tail`) to find a new client's callback. Client ID Metadata Documents are not advertised, because
   ChatGPT switches to them as soon as a server does and its fetch of the metadata has failed before.
-- Approving a flow: type the gateway token on the consent page and pick a profile, or script it:
+- Approving a flow: `/oauth/approve` sits behind a Cloudflare Access app (path `/oauth/approve` on the
+  gateway's hostname, a policy that lets only the owner in). The Worker also checks the JWT Access adds
+  (`Cf-Access-Jwt-Assertion`: signature from the team's certs, issuer, audience, expiry), so a request that did
+  not pass Access is refused. The consent page links to the approval page; after the Access login, pick a
+  profile there. Or script it with an Access session cookie, sending no `Origin`:
 
   ```bash
-  curl -s -X POST https://mcp-gateway.yulin0629.workers.dev/oauth/approve \
-    -H "Authorization: Bearer $MCP_GATEWAY_BEARER_TOKEN" \
-    --data-urlencode "flow=<hidden flow field of the consent page>" --data-urlencode "profile=personal"
+  curl -s -b <Access session cookie jar> https://mcp-gateway.yulin0629.workers.dev/oauth/approve \
+    --data-urlencode "flow=<flow from the consent page's /oauth/approve?flow= link>" --data-urlencode "profile=personal"
   ```
 
   The response is `{"redirect": "..."}`; send the browser there. A `/machines/mcp` flow needs no `profile`
-  (it is always `machines`).
+  (it is always `machines`). A POST with any other `Origin` than the gateway is refused.
+- Every grant carries `OAUTH_GENERATION`; setting a new value revokes every grant at once.
 
 ## Secrets
 
 | Worker secret | Value |
 |---|---|
-| `MCP_BEARER_TOKEN` | the gateway's own token |
+| `OAUTH_GENERATION` | stamped on every grant; a new value revokes all of them |
+| `ACCESS_TEAM_DOMAIN` | the Access team domain (`<team>.cloudflareaccess.com`) |
+| `ACCESS_AUD` | the Application Audience (AUD) tag of the Access app in front of `/oauth/approve` |
 | `FXTWITTER_TOKEN` | fxtwitter-mcp's `MCP_BEARER_TOKEN` |
 | `REDDITAPIS_TOKEN`, `DISCORD_TOKEN`, `AZURE_BOARDS_TOKEN`, `THREADS_TOKEN`, `FACEBOOK_TOKEN` | the `GATEWAY_TOKEN` secret set on those Workers |
 | `DEVSPACE_M2_TOKEN`, `DEVSPACE_M4_TOKEN`, `DEVSPACE_MBP_TOKEN`, `DEVSPACE_ORACLE_TOKEN` | `staticBearerToken` in `~/.devspace/auth.json` on that machine |

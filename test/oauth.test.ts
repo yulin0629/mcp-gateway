@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { OAuthState, ISSUER, RESOURCE, MACHINES_RESOURCE, SCOPE, authenticate, discovery, digest, challenge } from "../src/oauth.ts";
 import type { OAuthStorage, OAuthTransaction } from "../src/oauth.ts";
@@ -30,11 +30,31 @@ class MemoryStorage implements OAuthStorage {
 }
 const redirect = "https://chatgpt.com/connector_platform_oauth_redirect";
 // These are deliberately fake credentials, never read from the real environment.
-const secret = "test-only-master-secret-not-a-production-credential";
+const secret = "test-only-bearer-not-a-production-credential";
 const verifier = "v".repeat(43);
+
+// A stand-in for Cloudflare Access: one signing key served from the team's certs URL, and a key it does not serve.
+const team = "test-team.cloudflareaccess.com";
+const aud = "test-access-aud";
+const rsa = { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" };
+const signing = await crypto.subtle.generateKey(rsa, true, ["sign", "verify"]) as CryptoKeyPair;
+const stranger = await crypto.subtle.generateKey(rsa, true, ["sign", "verify"]) as CryptoKeyPair;
+const published = { ...await crypto.subtle.exportKey("jwk", signing.publicKey), kid: "k1" };
+mock.method(globalThis, "fetch", async (input: string | URL | Request) =>
+  String(input instanceof Request ? input.url : input) === `https://${team}/cdn-cgi/access/certs`
+    ? Response.json({ keys: [published], public_cert: { kid: "k1" } }) : new Response(null, { status: 404 }));
+const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+async function jwt(claims: Record<string, unknown> = {}, key = signing.privateKey, kid = "k1"): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const signed = `${encode({ alg: "RS256", kid, typ: "JWT" })}.${encode({ iss: `https://${team}`, aud: [aud], email: "owner@example.test",
+    iat: now, nbf: now, exp: now + 600, ...claims })}`;
+  return `${signed}.${Buffer.from(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(signed))).toString("base64url")}`;
+}
+const ACCESS = { "Cf-Access-Jwt-Assertion": await jwt() };
+
 function setup() {
   const storage = new MemoryStorage();
-  const env = { MCP_BEARER_TOKEN: secret };
+  const env = { OAUTH_GENERATION: "test-generation", ACCESS_TEAM_DOMAIN: team, ACCESS_AUD: aud };
   const state = new OAuthState({ storage }, env);
   const send = (path: string, init?: RequestInit) => state.fetch(new Request(`${ISSUER}${path}`, init));
   const post = (path: string, body: Record<string, string>, headers: Record<string, string> = {}) => send(path, {
@@ -49,13 +69,16 @@ function setup() {
       scope: SCOPE, code_challenge_method: "S256", code_challenge: await digest(verifier), state: "state-value", ...extra });
     const response = await send(`/oauth/authorize?${params}`);
     const html = await response.text();
-    const flow = /name="flow" value="([^"]+)"/.exec(html)?.[1] ?? "";
+    const flow = /\/oauth\/approve\?flow=([^"]+)"/.exec(html)?.[1] ?? "";
     const cookie = response.headers.get("Set-Cookie")?.split(";")[0] ?? "";
     return { response, html, flow, cookie };
   };
-  const approve = (flow: string, cookie: string, extra: Record<string, string> = {}, origin = ISSUER) => post("/oauth/authorize", {
-    flow, password: secret, decision: "approve", ...extra,
-  }, { Origin: origin, Cookie: cookie });
+  // The browser path: the confirmation page, then its form POST with the CSRF cookie.
+  const confirm = (flow: string, access: Record<string, string> = ACCESS) => send(`/oauth/approve?flow=${flow}`, { headers: access });
+  const approve = (flow: string, cookie: string, extra: Record<string, string> = {}, origin = ISSUER, access: Record<string, string> = ACCESS) =>
+    post("/oauth/approve", { flow, decision: "approve", ...extra }, { Origin: origin, Cookie: cookie, ...access });
+  // The scripted path: no Origin, the Access session only.
+  const script = (flow: string, extra: Record<string, string> = {}, access: Record<string, string> = ACCESS) => post("/oauth/approve", { flow, ...extra }, access);
   const grant = async () => {
     const { body } = await register();
     const client = body.client_id as string;
@@ -74,7 +97,7 @@ function setup() {
     grant_type: "refresh_token", client_id: client, refresh_token: token, resource: RESOURCE, ...extra,
   });
   const check = (token: string) => send("/internal/verify", { method: "POST", body: token });
-  return { storage, state, env, send, post, register, begin, approve, grant, exchange, refresh, check };
+  return { storage, state, env, send, post, register, begin, confirm, approve, script, grant, exchange, refresh, check };
 }
 
 test("OAuth discovery binds the MCP resource, advertises PKCE and refresh, and challenges clients", async () => {
@@ -90,13 +113,14 @@ test("OAuth discovery binds the MCP resource, advertises PKCE and refresh, and c
   assert.equal(discovery("/missing"), null);
 });
 
-test("existing Bearer works without OAuth storage; query and malformed credentials are rejected", async () => {
-  const env = { MCP_BEARER_TOKEN: secret };
-  assert.equal(await authorized(new Request(RESOURCE, { headers: { Authorization: `Bearer ${secret}` } }), env), true);
-  assert.equal(await authorized(new Request(`${RESOURCE}?token=${secret}`), env), false);
-  assert.equal(await authorized(new Request(RESOURCE, { headers: { Authorization: "Basic test" } }), env), false);
-  assert.equal(await authorized(new Request(RESOURCE, { headers: { Authorization: "Bearer wrong" } }), env), false);
-  assert.equal(await authorized(new Request(RESOURCE, { headers: { Authorization: `Bearer ${secret}` } }), { MCP_BEARER_TOKEN: "" }), false);
+test("only OAuth access tokens authenticate; query and malformed credentials are rejected; no generation fails closed", async () => {
+  const env = { OAUTH_GENERATION: "test-generation" };
+  for (const request of [new Request(RESOURCE, { headers: { Authorization: `Bearer ${secret}` } }), new Request(`${RESOURCE}?token=${secret}`),
+    new Request(RESOURCE, { headers: { Authorization: "Basic test" } })]) {
+    assert.equal(await authorized(request, env), false);
+  }
+  const unconfigured = new OAuthState({ storage: new MemoryStorage() }, {});
+  assert.equal((await unconfigured.fetch(new Request(`${ISSUER}/oauth/register`, { method: "POST", body: JSON.stringify({ redirect_uris: [redirect] }) }))).status, 503);
 });
 
 test("registration validates callbacks, public client authentication and grants", async () => {
@@ -124,9 +148,10 @@ test("registration validates callbacks, public client authentication and grants"
   const login = await f.begin(registered.body.client_id);
   assert.ok(login.html.includes("&lt;script&gt;"));
   // Without the callback origin Chromium blocks the redirect that follows the consent POST.
-  assert.match(login.response.headers.get("Content-Security-Policy") ?? "", /form-action 'self' https:\/\/chatgpt\.com;/);
+  const confirmation = await f.confirm(login.flow);
+  assert.match(confirmation.headers.get("Content-Security-Policy") ?? "", /form-action 'self' https:\/\/chatgpt\.com;/);
+  assert.ok((await confirmation.text()).includes("&lt;script&gt;"));
   assert.ok(!login.html.includes("<script>"));
-  assert.ok(!login.html.includes(secret));
   assert.ok(login.response.headers.get("Content-Security-Policy")?.includes("frame-ancestors 'none'"));
   assert.ok(login.response.headers.get("Set-Cookie")?.includes("HttpOnly; SameSite=Lax"));
 });
@@ -140,30 +165,47 @@ test("authorization rejects invalid redirect, resource, scope, PKCE and duplicat
   assert.equal((await f.send(`/oauth/authorize?client_id=${body.client_id}&client_id=duplicate`)).status, 400);
 });
 
-test("consent requires same-origin POST, CSRF cookie and the existing MCP credential", async () => {
+test("approval requires a valid Access JWT, then a same-origin POST with the CSRF cookie or a script without Origin", async () => {
   const f = setup();
   const { body } = await f.register();
   const { flow, cookie } = await f.begin(body.client_id);
+  const now = Math.floor(Date.now() / 1000);
+  for (const token of ["", "a.b.c", await jwt({ aud: ["another-app"] }), await jwt({ iss: "https://other-team.cloudflareaccess.com" }),
+    await jwt({ exp: now - 1 }), await jwt({ nbf: now + 600 }), await jwt({}, stranger.privateKey), await jwt({}, signing.privateKey, "unknown-kid")]) {
+    const access = token ? { "Cf-Access-Jwt-Assertion": token } : {};
+    assert.equal((await f.confirm(flow, access)).status, 403);
+    assert.equal((await f.approve(flow, cookie, {}, ISSUER, access)).status, 403);
+    assert.equal((await f.script(flow, {}, access)).status, 403);
+  }
+  // Access configured on the gateway but not set: refused even with a JWT that would pass.
+  const bare = new OAuthState({ storage: f.storage }, { OAUTH_GENERATION: "test-generation" });
+  assert.equal((await bare.fetch(new Request(`${ISSUER}/oauth/approve`, { method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", ...ACCESS }, body: new URLSearchParams({ flow }) }))).status, 403);
+  // A cross-site form, a browser that hid its origin, and a browser without the flow's cookie are refused.
   assert.equal((await f.approve(flow, cookie, {}, "https://evil.test")).status, 403);
+  assert.equal((await f.approve(flow, cookie, {}, "null")).status, 403);
   assert.equal((await f.approve(flow, "")).status, 403);
-  assert.equal((await f.approve(flow, cookie, { password: "wrong" })).status, 403);
+  assert.equal((await f.approve(flow, cookie, { decision: "maybe" })).status, 400);
+  const page = await f.confirm(flow);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /<form method="post" action="\/oauth\/approve">/);
   const approved = await f.approve(flow, cookie);
   assert.equal(approved.status, 303);
-  assert.ok(!approved.headers.get("Location")?.includes(secret));
   assert.equal((await f.approve(flow, cookie)).status, 403);
+  assert.equal((await f.confirm(flow)).status, 400);
 });
 
 test("cancel returns access_denied without issuing a code", async () => {
   const f = setup();
   const { body } = await f.register();
   const { flow, cookie } = await f.begin(body.client_id);
-  const response = await f.approve(flow, cookie, { decision: "deny", password: "" });
+  const response = await f.approve(flow, cookie, { decision: "deny" });
   const callback = new URL(response.headers.get("Location")!);
   assert.equal(callback.searchParams.get("error"), "access_denied");
   assert.equal(callback.searchParams.get("code"), null);
 });
 
-test("OAuth and static Bearer both authenticate; storage contains token hashes, never secret values", async () => {
+test("OAuth access tokens authenticate, other Bearers do not; storage contains token hashes, never secret values", async () => {
   const f = setup();
   const { client, code } = await f.grant();
   const response = await f.exchange(client, code);
@@ -177,11 +219,11 @@ test("OAuth and static Bearer both authenticate; storage contains token hashes, 
   assert.equal((await f.check(tokens.refresh_token)).status, 401);
   const namespace = { idFromName: () => "oauth", get: () => ({ fetch: (url: string, init: RequestInit) => f.state.fetch(new Request(url, init)) }) };
   const env = { ...f.env, OAUTH_STATE: namespace as any };
-  for (const token of [secret, tokens.access_token]) {
-    assert.equal(await authorized(new Request(RESOURCE, { headers: { Authorization: `Bearer ${token}` } }), env), true);
+  for (const [token, expected] of [[tokens.access_token, true], [tokens.refresh_token, false], [secret, false]] as const) {
+    assert.equal(await authorized(new Request(RESOURCE, { headers: { Authorization: `Bearer ${token}` } }), env), expected);
   }
   const stored = JSON.stringify([...f.storage.records]);
-  for (const token of [secret, code, tokens.access_token, tokens.refresh_token]) assert.ok(!stored.includes(token));
+  for (const token of [code, tokens.access_token, tokens.refresh_token]) assert.ok(!stored.includes(token));
   assert.equal(response.headers.get("Cache-Control"), "no-store");
 });
 
@@ -209,7 +251,7 @@ test("concurrent code exchanges and refreshes cannot redeem the same credential 
   assert.equal((await f.check(newer.access_token)).status, 401);
 });
 
-test("refresh rotation, reuse detection, revocation and master-secret rotation invalidate sessions", async () => {
+test("refresh rotation, reuse detection, revocation and a new grant generation invalidate sessions", async () => {
   const f = setup();
   const { client, code } = await f.grant();
   const old = await (await f.exchange(client, code)).json();
@@ -226,7 +268,7 @@ test("refresh rotation, reuse detection, revocation and master-secret rotation i
   assert.equal((await f.check(tokens2.access_token)).status, 401);
   const grant3 = await f.grant();
   const tokens3 = await (await f.exchange(grant3.client, grant3.code)).json();
-  f.env.MCP_BEARER_TOKEN = "rotated-test-only-secret";
+  f.env.OAUTH_GENERATION = "rotated-generation";
   assert.equal((await f.check(tokens3.access_token)).status, 401);
   assert.equal((await f.refresh(grant3.client, tokens3.refresh_token)).status, 400);
 });
@@ -256,15 +298,12 @@ test("expired flows, codes, access and refresh sessions are rejected and cleaned
   assert.equal(await f.storage.get(key), undefined);
 });
 
-test("malformed, oversized and duplicate bodies fail safely; brute force is limited", async () => {
+test("malformed, oversized and duplicate bodies fail safely", async () => {
   const f = setup();
   assert.equal((await f.send("/oauth/register", { method: "POST", body: "{" })).status, 400);
   assert.equal((await f.send("/oauth/register", { method: "POST", body: "x".repeat(8193) })).status, 413);
   assert.equal((await f.send("/oauth/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: "client_id=a&client_id=b" })).status, 400);
-  const { body } = await f.register();
-  const { flow, cookie } = await f.begin(body.client_id);
-  for (let i = 0; i < 10; i++) assert.equal((await f.approve(flow, cookie, { password: "wrong" })).status, 403);
-  assert.equal((await f.approve(flow, cookie, { password: "wrong" })).status, 429);
+  assert.equal((await f.send("/oauth/approve", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", ...ACCESS }, body: "flow=a&flow=b" })).status, 400);
 });
 
 
@@ -328,26 +367,26 @@ test("registration rate limits apply globally across distinct source IPs", async
   assert.equal((await register("another-source")).status, 429);
 });
 
-test("Bearer approval issues a code without the consent form; wrong or missing credentials are refused", async () => {
+test("a script holding the Access session approves without the consent form and gets the callback URL", async () => {
   const f = setup();
   const client = (await f.register()).body.client_id as string;
   const { flow } = await f.begin(client);
-  assert.equal((await f.post("/oauth/approve", { flow })).status, 403);
-  assert.equal((await f.post("/oauth/approve", { flow }, { Authorization: "Bearer wrong" })).status, 403);
-  const approved = await f.post("/oauth/approve", { flow }, { Authorization: `Bearer ${secret}` });
+  assert.equal((await f.script(flow, {}, {})).status, 403);
+  assert.equal((await f.script(flow, {}, { Authorization: `Bearer ${secret}` })).status, 403);
+  const approved = await f.script(flow);
   assert.equal(approved.status, 200);
   const callback = new URL((await approved.json() as { redirect: string }).redirect);
   assert.equal(callback.origin + callback.pathname, redirect);
   assert.equal(callback.searchParams.get("state"), "state-value");
   assert.equal((await f.exchange(client, callback.searchParams.get("code")!)).status, 200);
-  assert.equal((await f.post("/oauth/approve", { flow }, { Authorization: `Bearer ${secret}` })).status, 400);
+  assert.equal((await f.script(flow)).status, 400);
 });
 
 test("the client tag comes from the callback the grant used, not the first registered one", async () => {
   const f = setup();
   const client = (await f.register({ redirect_uris: ["https://claude.ai/api/mcp/auth_callback", redirect] })).body.client_id as string;
   const { flow } = await f.begin(client); // authorizes through the ChatGPT callback, the second one
-  const approved = await f.post("/oauth/approve", { flow }, { Authorization: `Bearer ${secret}` });
+  const approved = await f.script(flow);
   const code = new URL((await approved.json() as { redirect: string }).redirect).searchParams.get("code")!;
   const tokens = await (await f.exchange(client, code)).json() as { access_token: string; refresh_token: string };
   assert.equal((await (await f.check(tokens.access_token)).json() as { client?: string }).client, "chatgpt-web");
@@ -357,11 +396,10 @@ test("the client tag comes from the callback the grant used, not the first regis
 
 test("the profile chosen at approval follows the grant through refresh; unknown profiles are refused", async () => {
   const f = setup();
-  const env = { MCP_BEARER_TOKEN: secret };
   const client = (await f.register()).body.client_id as string;
   const first = await f.begin(client);
-  assert.equal((await f.post("/oauth/approve", { flow: first.flow, profile: "everything" }, { Authorization: `Bearer ${secret}` })).status, 400);
-  const approved = await f.post("/oauth/approve", { flow: first.flow, profile: "work" }, { Authorization: `Bearer ${secret}` });
+  assert.equal((await f.script(first.flow, { profile: "everything" })).status, 400);
+  const approved = await f.script(first.flow, { profile: "work" });
   const code = new URL((await approved.json() as { redirect: string }).redirect).searchParams.get("code")!;
   const tokens = await (await f.exchange(client, code)).json() as { access_token: string; refresh_token: string };
   const verified = await (await f.check(tokens.access_token)).json() as { id: string; profile: string };
@@ -371,53 +409,48 @@ test("the profile chosen at approval follows the grant through refresh; unknown 
 
   // Without an explicit profile the grant gets the default one.
   const second = await f.begin(client);
-  const plain = await f.post("/oauth/approve", { flow: second.flow }, { Authorization: `Bearer ${secret}` });
+  const plain = await f.script(second.flow);
   const plainCode = new URL((await plain.json() as { redirect: string }).redirect).searchParams.get("code")!;
   const plainTokens = await (await f.exchange(client, plainCode)).json() as { access_token: string };
   assert.equal((await (await f.check(plainTokens.access_token)).json() as { profile: string }).profile, "personal");
-
-  // The static gateway token is the owner: every backend.
-  assert.deepEqual(await authenticate(new Request(RESOURCE, { headers: { Authorization: `Bearer ${secret}` } }), env), { id: "static", profile: "all" });
 });
 
-test("the machines resource is a separate grant: only profile machines, never reachable by a main grant or the static token", async () => {
+test("the machines resource is a separate grant: only profile machines, never reachable by a main grant", async () => {
   const f = setup();
-  const env = { MCP_BEARER_TOKEN: secret };
   assert.equal((await discovery("/.well-known/oauth-protected-resource/machines/mcp")!.json()).resource, MACHINES_RESOURCE);
   assert.ok(challenge(MACHINES_RESOURCE).includes(`resource_metadata="${ISSUER}/.well-known/oauth-protected-resource/machines/mcp"`));
-  const bearer = { Authorization: `Bearer ${secret}` };
   const codeOf = async (response: Response) => new URL((await response.json() as { redirect: string }).redirect).searchParams.get("code")!;
   const verify = (token: string, resource: string) => f.send(`/internal/verify?resource=${encodeURIComponent(resource)}`, { method: "POST", body: token });
   const client = (await f.register()).body.client_id as string;
 
-  // The consent page for the machines resource offers machines only; the main one never offers it.
+  // The confirmation page for the machines resource offers machines only; the main one never offers it.
   const machines = await f.begin(client, { resource: MACHINES_RESOURCE });
-  assert.deepEqual([...machines.html.matchAll(/<option value="([^"]+)"/g)].map((m) => m[1]), ["machines"]);
-  assert.ok(!(await f.begin(client)).html.includes('value="machines"'));
+  const options = async (flow: string) => [...(await (await f.confirm(flow)).text()).matchAll(/<option value="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(await options(machines.flow), ["machines"]);
+  assert.deepEqual(await options((await f.begin(client)).flow), ["personal", "work", "all"]);
 
   // A profile the resource does not carry is refused, both ways.
-  assert.equal((await f.post("/oauth/approve", { flow: machines.flow, profile: "personal" }, bearer)).status, 400);
+  assert.equal((await f.script(machines.flow, { profile: "personal" })).status, 400);
   const main = await f.begin(client);
-  assert.equal((await f.post("/oauth/approve", { flow: main.flow, profile: "machines" }, bearer)).status, 400);
+  assert.equal((await f.script(main.flow, { profile: "machines" })).status, 400);
 
   // Without an explicit profile, the machines resource grants machines; the code redeems only for that resource.
   const again = await f.begin(client, { resource: MACHINES_RESOURCE });
-  const code = await codeOf(await f.post("/oauth/approve", { flow: again.flow }, bearer));
+  const code = await codeOf(await f.script(again.flow));
   assert.equal((await f.exchange(client, code, { resource: RESOURCE })).status, 400);
   const third = await f.begin(client, { resource: MACHINES_RESOURCE });
-  const tokens = await (await f.exchange(client, await codeOf(await f.post("/oauth/approve", { flow: third.flow }, bearer)), { resource: MACHINES_RESOURCE })).json() as { access_token: string; refresh_token: string };
+  const tokens = await (await f.exchange(client, await codeOf(await f.script(third.flow)), { resource: MACHINES_RESOURCE })).json() as { access_token: string; refresh_token: string };
   assert.equal((await (await verify(tokens.access_token, MACHINES_RESOURCE)).json() as { profile: string }).profile, "machines");
   assert.equal((await verify(tokens.access_token, RESOURCE)).status, 401);
   assert.equal((await f.refresh(client, tokens.refresh_token, { resource: RESOURCE })).status, 400);
   assert.equal((await f.refresh(client, tokens.refresh_token, { resource: MACHINES_RESOURCE })).status, 200);
 
-  // A main grant does not open the machines resource, and neither does the static token.
-  const plain = await (await f.exchange(client, await codeOf(await f.post("/oauth/approve", { flow: (await f.begin(client)).flow }, bearer)))).json() as { access_token: string };
+  // A main grant does not open the machines resource.
+  const plain = await (await f.exchange(client, await codeOf(await f.script((await f.begin(client)).flow)))).json() as { access_token: string };
   assert.equal((await verify(plain.access_token, MACHINES_RESOURCE)).status, 401);
-  assert.equal(await authenticate(new Request(MACHINES_RESOURCE, { headers: bearer }), env, MACHINES_RESOURCE), null);
 
   // A grant made on /mcp as machines before the split neither verifies nor refreshes.
-  const old = await (await f.exchange(client, await codeOf(await f.post("/oauth/approve", { flow: (await f.begin(client)).flow }, bearer)))).json() as { access_token: string; refresh_token: string };
+  const old = await (await f.exchange(client, await codeOf(await f.script((await f.begin(client)).flow)))).json() as { access_token: string; refresh_token: string };
   const familyKey = `family:${(await f.storage.get<any>(`access:${await digest(old.access_token)}`)).family}`;
   await f.storage.put(familyKey, { ...await f.storage.get<any>(familyKey), profile: "machines" });
   assert.equal((await verify(old.access_token, RESOURCE)).status, 401);
@@ -427,7 +460,7 @@ test("the machines resource is a separate grant: only profile machines, never re
   const legacy = await f.begin(client);
   const { resource: _, ...flow } = await f.storage.get<any>(`flow:${legacy.flow}`);
   await f.storage.put(`flow:${legacy.flow}`, flow);
-  assert.equal((await f.exchange(client, await codeOf(await f.post("/oauth/approve", { flow: legacy.flow }, bearer)))).status, 200);
+  assert.equal((await f.exchange(client, await codeOf(await f.script(legacy.flow)))).status, 200);
 });
 
 test("a refresh near the end of the 30-day session starts a new one", async () => {

@@ -286,7 +286,7 @@ test("a tool call carries the grant's chat product to the backend, so agentmemor
     if (body.method === "tools/call") seen.push(input.headers.get("X-AgentMemory-MCP-Client"));
     return Response.json({ jsonrpc: "2.0", id: body.id, result: body.method === "tools/list" ? { tools: TOOLS } : { content: [{ type: "text", text: "ok" }] } });
   });
-  for (const principal of [{ id: "p1", profile: "personal", client: "claude-web" }, { id: "static", profile: "all" }]) {
+  for (const principal of [{ id: "p1", profile: "personal", client: "claude-web" }, { id: "p2", profile: "all" }]) {
     const handler = createMcpHandler(() => createServer(ENV, principal), { legacy: "stateless" });
     const response = await handler.fetch(new Request("https://gateway.test/mcp", { method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "call_tool" },
