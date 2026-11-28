@@ -4,19 +4,25 @@ on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
 
+# A new push replaces the review of the previous one.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   claude-review:
-    # Only the owner and collaborators: a pull request from a fork gets no secrets anyway.
+    # Only the owner and collaborators, on branches of this repository: a pull request from a fork gets no secrets anyway.
     if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
       github.event.pull_request.author_association)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       # write: the review is posted as PR comments; with read it ran and posted nothing.
       pull-requests: write
-      issues: read
-      id-token: write
 
     steps:
       - name: Checkout repository
@@ -24,27 +30,43 @@ jobs:
         with:
           fetch-depth: 1
 
+      # One pass by one model over the checked-out pull request, no plugin and no subagents. The code-review plugin
+      # was dropped: it skips a pull request Claude has commented on, spends agents on CLAUDE.md files this
+      # repository does not have, and its background agents made the run end before the review
+      # (anthropics/claude-code-action#1499: the action stops at the first result).
       - name: Run Claude Code Review
         id: review
         uses: anthropics/claude-code-action@v1
         env:
-          # The plugin's review agents must finish inside the run: with background agents the run ended while they
-          # were still working ("waiting for their results") and nothing was posted.
+          # Nothing may run in the background: the action would end the run while it was still working.
           CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # With this token the action does not exchange an OIDC token, so it does not require this file to be
+          # identical to the one on main, and a change to this file no longer forces every open branch to merge main.
+          # The comments are then posted by github-actions[bot].
+          github_token: ${{ secrets.GITHUB_TOKEN }}
           claude_args: |
             --model claude-opus-5-5
-            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh search:*)"
-          plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
-          plugins: 'code-review@claude-code-plugins'
-          # --comment: without it the plugin reports to the log only and posts nothing on the PR.
-          # The sentence after it: the plugin stops when Claude has commented before, so a later push got no review.
-          prompt: >-
-            /code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment
-            (Review commit ${{ github.event.pull_request.head.sha }}. A Claude comment made before this commit is
-            not a review of it: do not stop because of it, and review the pull request as it is now.
-            Do not finish while a review agent is still running: wait for every agent's result, then post the comment.)
+            --max-turns 50
+            --disallowedTools "Agent"
+            --allowedTools "Read,Glob,Grep,mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
+          prompt: |
+            Review pull request #${{ github.event.pull_request.number }} in ${{ github.repository }} at commit ${{ github.event.pull_request.head.sha }}.
+
+            The pull request is checked out in the current directory. Read the diff with `gh pr diff ${{ github.event.pull_request.number }}`, and read the surrounding files with Read, Grep and Glob to verify every suspected issue before you report it.
+
+            Report only what this pull request introduces:
+            - bugs, logic errors, race conditions and edge cases that break behaviour
+            - security problems (a bypass of authentication or authorization, injection, a leaked secret, an unsafe default)
+            - regressions and broken contracts with existing code or tests
+
+            Do not report style, refactoring preferences, problems that existed before, or anything you could not verify in the code. Review this commit even when earlier review comments exist on the pull request.
+
+            Posting:
+            - For each verified issue, post one inline comment with `mcp__github_inline_comment__create_inline_comment` and `confirmed: true`. Start it with `**Claude review:**`. Add a suggestion block only when the fix is complete in five lines or fewer.
+            - With no verified issue, post one comment with `gh pr comment ${{ github.event.pull_request.number }} --body ...` that starts with `## Claude Code Review` and says that no issue was found in commit ${{ github.event.pull_request.head.sha }}.
+            - Finish only after every comment is posted.
 
       # The action hides Claude's output; its last message says what the review concluded or why it stopped.
       - name: Show the review result
