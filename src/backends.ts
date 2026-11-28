@@ -1,4 +1,6 @@
-// The backends this gateway fronts. Adding a server = one entry here, one Worker secret, redeploy.
+// The backends this gateway fronts. A new server registers itself at runtime (PUT /backends/<id>, see
+// parseRegistration) and needs no change here. This list keeps the backends that need deploy-time config:
+// service bindings, which Cloudflare only accepts in wrangler.jsonc, and the ones registered before that existed.
 // The gateway's own tool list never changes, so no client has to be touched.
 
 export interface Backend {
@@ -13,7 +15,9 @@ export interface Backend {
   /** Service binding name (same Cloudflare account); workers.dev to workers.dev fetches are blocked otherwise. */
   binding?: string;
   /** Worker secret holding the backend's Bearer token. A backend without its secret is reported as not configured. */
-  tokenEnv: string;
+  tokenEnv?: string;
+  /** The Bearer token itself, for a registered backend (kept in the OAuthState Durable Object). */
+  token?: string;
   /** Profiles that may reach this backend. The "all" profile reaches every backend. */
   profiles: string[];
   /** Extra guidance written into the backend's skill. */
@@ -127,7 +131,41 @@ export const BACKENDS: Backend[] = [
   },
 ];
 
+// Registered backends, as last loaded from storage by loadRegistered() in oauth.ts.
+let registered: Backend[] = [];
+export function setRegistered(list: Backend[]): void { registered = list; }
+
 // "all" is every backend, the machines included, so one connector per account is enough.
 export function visible(profile: string): Backend[] {
-  return BACKENDS.filter((b) => profile === "all" || b.profiles.includes(profile));
+  return [...BACKENDS, ...registered].filter((b) => profile === "all" || b.profiles.includes(profile));
+}
+
+const ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+// A registration body: url and token are required; profiles default to personal ("all" reaches every backend anyway).
+export function parseRegistration(id: string, body: unknown): Backend | string {
+  if (!ID.test(id)) return "id: lowercase letters, digits and '-', at most 40";
+  if (BACKENDS.some((b) => b.id === id)) return `id: "${id}" is built in`;
+  if (!body || typeof body !== "object" || Array.isArray(body)) return "body: a JSON object";
+  const b = body as Record<string, unknown>;
+  const str = (key: string, max: number) => b[key] === undefined || (typeof b[key] === "string" && (b[key] as string).length <= max);
+  let url: URL;
+  try { url = new URL(typeof b.url === "string" && b.url.length <= 512 ? b.url : ""); } catch { return "url: an https URL"; }
+  if (url.protocol !== "https:" || url.username || url.password) return "url: an https URL without credentials";
+  if (typeof b.token !== "string" || !b.token || b.token.length > 4096) return "token: the Bearer token the gateway sends";
+  if (!str("title", 80) || !str("summary", 300) || !str("notes", 2000)) return "title, summary, notes: strings (80, 300, 2000 characters)";
+  const profiles = b.profiles ?? [DEFAULT_PROFILE];
+  if (!Array.isArray(profiles) || !profiles.every((p) => typeof p === "string" && PROFILES.includes(p) && p !== "all")) {
+    return `profiles: some of ${PROFILES.filter((p) => p !== "all").join(", ")}`;
+  }
+  if (b.callTimeoutMs !== undefined && !(Number.isInteger(b.callTimeoutMs) && (b.callTimeoutMs as number) >= 1000 && (b.callTimeoutMs as number) <= 95_000)) {
+    return "callTimeoutMs: 1000 to 95000";
+  }
+  if (b.watchable !== undefined && typeof b.watchable !== "boolean") return "watchable: true or false";
+  return {
+    id, title: (b.title as string | undefined) ?? id, summary: (b.summary as string | undefined) ?? "", url: url.href, token: b.token,
+    profiles: [...new Set(profiles as string[])],
+    ...(b.notes ? { notes: b.notes as string } : {}),
+    ...(b.callTimeoutMs ? { callTimeoutMs: b.callTimeoutMs as number } : {}),
+    ...(b.watchable !== undefined ? { watchable: b.watchable as boolean } : {}),
+  };
 }

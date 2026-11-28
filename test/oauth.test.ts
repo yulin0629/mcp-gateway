@@ -1,6 +1,7 @@
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { OAuthState, ISSUER, RESOURCE, MACHINES_RESOURCE, SCOPE, authenticate, discovery, digest, challenge } from "../src/oauth.ts";
+import { OAuthState, ISSUER, RESOURCE, MACHINES_RESOURCE, SCOPE, authenticate, discovery, digest, challenge, loadRegistered, resetRegistry } from "../src/oauth.ts";
+import { visible } from "../src/backends.ts";
 import type { OAuthStorage, OAuthTransaction } from "../src/oauth.ts";
 const authorized = async (request: Request, env: any) => (await authenticate(request, env)) !== null;
 
@@ -461,4 +462,42 @@ test("the machines resource is a separate grant: only profile machines, never re
   const { resource: _, ...flow } = await f.storage.get<any>(`flow:${legacy.flow}`);
   await f.storage.put(`flow:${legacy.flow}`, flow);
   assert.equal((await f.exchange(client, await codeOf(await f.script(legacy.flow)))).status, 200);
+});
+
+test("a server registers itself behind Access, shows up for its profiles, and lists without its token", async (t) => {
+  const f = setup();
+  t.after(resetRegistry);
+  const put = (id: string, body: unknown, headers: Record<string, string> = ACCESS) =>
+    f.send(`/backends/${id}`, { method: "PUT", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+  const xmsg = { url: "https://xmsg.example.test/mcp", token: "xmsg-test-token", title: "xmsg", summary: "Messages", profiles: ["machines"] };
+  assert.equal((await put("xmsg", xmsg, {})).status, 403);
+  assert.equal((await put("xmsg", xmsg, { ...ACCESS, Origin: ISSUER })).status, 403);
+  for (const [id, body] of [["Bad_Id", xmsg], ["fxtwitter", xmsg], ["xmsg", { ...xmsg, url: "http://xmsg.example.test/mcp" }],
+    ["xmsg", { ...xmsg, url: "https://user:pass@xmsg.example.test/mcp" }], ["xmsg", { ...xmsg, token: "" }],
+    ["xmsg", { ...xmsg, profiles: ["all"] }], ["xmsg", { ...xmsg, profiles: ["everything"] }], ["xmsg", { ...xmsg, callTimeoutMs: 120_000 }]] as const) {
+    assert.equal((await put(id, body)).status, 400, `${id} ${JSON.stringify(body)}`);
+  }
+  const saved = await put("xmsg", xmsg);
+  assert.equal(saved.status, 200);
+  assert.deepEqual(await saved.json(), { registered: "xmsg", profiles: ["machines"] });
+  assert.equal((await put("plain", { url: "https://plain.example.test/mcp", token: "t" })).status, 200);
+
+  const listing = await f.send("/backends", { headers: ACCESS });
+  const text = await listing.text();
+  assert.ok(!text.includes("xmsg-test-token"));
+  assert.deepEqual((JSON.parse(text) as { id: string }[]).map((b) => b.id).sort(), ["plain", "xmsg"]);
+  assert.equal((await f.send("/backends")).status, 403);
+
+  const env = { ...f.env, OAUTH_STATE: { idFromName: () => "oauth", get: () => ({ fetch: (url: string, init?: RequestInit) => f.state.fetch(new Request(url, init)) }) } as any };
+  await loadRegistered(env);
+  const ids = (profile: string) => visible(profile).map((b) => b.id);
+  assert.ok(ids("machines").includes("xmsg") && ids("all").includes("xmsg") && !ids("personal").includes("xmsg"));
+  // Without profiles a registration is personal.
+  assert.ok(ids("personal").includes("plain") && !ids("work").includes("plain"));
+  assert.equal(visible("all").find((b) => b.id === "xmsg")?.token, "xmsg-test-token");
+
+  assert.equal((await f.send("/backends/xmsg", { method: "DELETE", headers: ACCESS })).status, 200);
+  resetRegistry();
+  await loadRegistered(env);
+  assert.ok(!ids("all").includes("xmsg") && ids("all").includes("plain"));
 });

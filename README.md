@@ -60,11 +60,24 @@ show_changes. Run it after a change to the gateway or to DevSpace, from the MacB
 of those ids as `server`. A backend is listed only when a request needs it, so a sleeping machine delays
 `search_tools` and the skills listing (up to 6 s, once a minute) but not a call to another backend.
 
-To add a backend: add an entry to `src/backends.ts`, give the backend a token the gateway can present,
-store it with `wrangler secret put <TOKEN_ENV>`, add a service binding in `wrangler.jsonc` if it is a
-Worker on the same account, and deploy. A host that should not appear in the source goes in a secret named
-by `urlEnv` instead of `url`. A backend whose token or URL secret is missing is reported as
-"not configured on the gateway" instead of failing the gateway.
+To add a backend, register it; nothing here changes and nothing is redeployed. Send the request with a
+Cloudflare Access session (the same Access app as `/oauth/approve`; scripts only, no `Origin`):
+
+```bash
+curl -s -b <Access session cookie jar> -X PUT https://mcp-gateway.yulin0629.workers.dev/backends/<id> \
+  -H 'Content-Type: application/json' \
+  -d '{"url": "https://<host>/mcp", "token": "<Bearer the gateway sends>", "title": "...", "summary": "one line",
+       "profiles": ["personal"], "notes": "guidance for its skill", "callTimeoutMs": 25000, "watchable": true}'
+```
+
+`url` and `token` are required; `profiles` defaults to `personal` (`all` reaches every backend anyway). The
+same request again replaces the entry; `DELETE /backends/<id>` removes it; `GET /backends` lists them without
+tokens. Every isolate reloads the list within 30 s. Registered backends and their tokens live in the
+`OAuthState` Durable Object. A Worker on the same account is not reachable by its workers.dev URL from here
+(Cloudflare blocks it): give it a custom domain and register that, or add it to `src/backends.ts` with a
+service binding in `wrangler.jsonc`, a `wrangler secret put <TOKEN_ENV>` and a deploy. A built-in backend
+whose token or URL secret is missing is reported as "not configured on the gateway" instead of failing the
+gateway.
 
 A tool call through an OAuth grant carries the chat product behind it (`claude-web`, `chatgpt-web`, `grok-web`,
 `gemini-web`, from the callback the grant was issued through) in `X-AgentMemory-MCP-Client`; agentmemory adds it to the tags of a
@@ -83,8 +96,8 @@ Every client authenticates with an OAuth access token; there is no static token.
   callbacks in one registration, so a registration may carry up to 8). Refused registrations are logged
   (`wrangler tail`) to find a new client's callback. Client ID Metadata Documents are not advertised, because
   ChatGPT switches to them as soon as a server does and its fetch of the metadata has failed before.
-- Approving a flow: `/oauth/approve` sits behind a Cloudflare Access app (path `/oauth/approve` on the
-  gateway's hostname, a policy that lets only the owner in). The Worker also checks the JWT Access adds
+- Approving a flow: `/oauth/approve` sits behind a Cloudflare Access app (paths `/oauth/approve` and
+  `/backends` on the gateway's hostname, a policy that lets only the owner in). The Worker also checks the JWT Access adds
   (`Cf-Access-Jwt-Assertion`: signature from the team's certs, issuer, audience, expiry), so a request that did
   not pass Access is refused. The consent page links to the approval page; after the Access login, pick a
   profile there. Or script it with an Access session cookie, sending no `Origin`:

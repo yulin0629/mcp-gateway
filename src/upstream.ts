@@ -23,18 +23,23 @@ function endpoint(env: UpstreamEnv, backend: Backend): string | undefined {
   return typeof url === "string" && url !== "" ? url : undefined;
 }
 
+function token(env: UpstreamEnv, backend: Backend): string | undefined {
+  const value = backend.token ?? (backend.tokenEnv ? env[backend.tokenEnv] : undefined);
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
 export function configured(env: UpstreamEnv, backend: Backend): boolean {
-  return typeof env[backend.tokenEnv] === "string" && env[backend.tokenEnv] !== "" && endpoint(env, backend) !== undefined;
+  return token(env, backend) !== undefined && endpoint(env, backend) !== undefined;
 }
 
 let nextId = 0;
 export async function rpc(env: UpstreamEnv, backend: Backend, method: string, params: Record<string, unknown>, name?: string, timeoutMs = TIMEOUT_MS, client?: string): Promise<Record<string, unknown>> {
-  const token = env[backend.tokenEnv];
+  const bearer = token(env, backend);
   const url = endpoint(env, backend);
-  if (typeof token !== "string" || !token || !url) throw new UpstreamError(`${backend.id} is not configured on the gateway`);
+  if (!bearer || !url) throw new UpstreamError(`${backend.id} is not configured on the gateway`);
   const id = ++nextId;
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${token}`,
+    Authorization: `Bearer ${bearer}`,
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
     "MCP-Protocol-Version": VERSION,

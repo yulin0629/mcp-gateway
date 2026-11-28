@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { createServer } from "../src/mcp.ts";
+import { setRegistered } from "../src/backends.ts";
 import { UpstreamError, resetListCache, rpc } from "../src/upstream.ts";
 import { canonical, sign, validCallback, validSecret } from "../src/events.ts";
 
@@ -294,4 +295,19 @@ test("a tool call carries the grant's chat product to the backend, so agentmemor
     await response.text();
   }
   assert.deepEqual(seen, ["claude-web", null]);
+});
+
+test("a registered backend is listed for its profile and called with its own token", async (t) => {
+  resetListCache();
+  t.after(() => { setRegistered([]); resetListCache(); });
+  const state = { text: "v1", calls: [] as any[] };
+  backend(t, state);
+  setRegistered([{ id: "xmsg", title: "xmsg", summary: "Messages", url: "https://xmsg.example.test/mcp", token: "xmsg-token", profiles: ["machines"] }]);
+  const servers = async (profile: string) => payload(await client(profile)("tools/call", { name: "search_tools", arguments: {} })).servers.map((s: any) => s.server);
+  assert.ok((await servers("machines")).includes("xmsg"));
+  assert.ok((await servers("all")).includes("xmsg"));
+  assert.ok(!(await servers("personal")).includes("xmsg"));
+  const called = await client("machines")("tools/call", { name: "call_tool", arguments: { server: "xmsg", tool: "get_post", arguments: {} } });
+  assert.equal(called.result.content[0].text, "get_post:v1");
+  assert.equal(state.calls.find((c) => c.method === "tools/call")?.auth, "Bearer xmsg-token");
 });
