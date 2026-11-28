@@ -1,5 +1,5 @@
 // OAuth state is durable; the MCP transport itself remains stateless.
-import { PROFILES, DEFAULT_PROFILE, parseRegistration, setRegistered, type Backend } from "./backends.ts";
+import { PROFILES, DEFAULT_PROFILE, parseRegistration, setRegistered, validId, type Backend } from "./backends.ts";
 import { accessCaller, type AccessEnv } from "./access.ts";
 export const ISSUER = "https://mcp-gateway.yulin0629.workers.dev";
 export const RESOURCE = `${ISSUER}/mcp`;
@@ -377,7 +377,7 @@ export class OAuthState {
     const id = path.slice("/backends/".length);
     if (request.method === "DELETE") {
       const removed = await this.storage.transaction(async (store) => {
-        if (!await store.get(`backend:${id}`)) return false;
+        if (!validId(id) || !await store.get(`backend:${id}`)) return false;
         await store.delete(`backend:${id}`);
         return true;
       });

@@ -476,7 +476,8 @@ test("a server registers itself behind Access, shows up for its profiles, and li
   const xmsg = { url: "https://xmsg.example.test/mcp", token: "xmsg-test-token", title: "xmsg", summary: "Messages", profiles: ["machines"] };
   assert.equal((await put("xmsg", xmsg, {})).status, 403);
   assert.equal((await put("xmsg", xmsg, { ...ACCESS, Origin: ISSUER })).status, 403);
-  for (const [id, body] of [["Bad_Id", xmsg], ["fxtwitter", xmsg], ["xmsg", { ...xmsg, url: "http://xmsg.example.test/mcp" }],
+  // The id is also the skill's name, which allows no leading, trailing or doubled hyphen.
+  for (const [id, body] of [["Bad_Id", xmsg], ["xmsg-", xmsg], ["x--msg", xmsg], ["x".repeat(41), xmsg], ["fxtwitter", xmsg], ["xmsg", { ...xmsg, url: "http://xmsg.example.test/mcp" }],
     ["xmsg", { ...xmsg, url: "https://user:pass@xmsg.example.test/mcp" }], ["xmsg", { ...xmsg, token: "" }],
     ["xmsg", { ...xmsg, profiles: ["all"] }], ["xmsg", { ...xmsg, profiles: ["everything"] }], ["xmsg", { ...xmsg, callTimeoutMs: 120_000 }],
     // null is not "left out", and a token that cannot go in a header would save an unusable backend.
@@ -507,10 +508,13 @@ test("a server registers itself behind Access, shows up for its profiles, and li
   assert.ok(ids("machines").includes("xmsg") && ids("all").includes("xmsg") && !ids("personal").includes("xmsg"));
   // Without profiles a registration is personal.
   assert.ok(ids("personal").includes("plain") && !ids("work").includes("plain"));
+  // Its skill needs a description even when the registration gave no summary.
+  assert.ok(visible("personal").find((b) => b.id === "plain")?.summary);
   assert.equal(visible("all").find((b) => b.id === "xmsg")?.token, "xmsg-test-token");
 
   // Removing an id that is not registered says so; a typo must not look like a removal.
   assert.equal((await f.send("/backends/xmgs", { method: "DELETE", headers: ACCESS })).status, 404);
+  assert.equal((await f.send(`/backends/${"x".repeat(3000)}`, { method: "DELETE", headers: ACCESS })).status, 404);
   assert.equal((await f.send("/backends/xmsg", { method: "DELETE", headers: ACCESS })).status, 200);
   resetRegistry();
   await loadRegistered(env);

@@ -141,10 +141,11 @@ export function visible(profile: string): Backend[] {
   return [...BACKENDS, ...registered].filter((b) => profile === "all" || b.profiles.includes(profile));
 }
 
-const ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+// The id is also the name of the backend's skill: lowercase words joined by single hyphens, at most 40 characters.
+export function validId(id: string): boolean { return id.length <= 40 && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(id); }
 // A registration body: url and token are required; profiles default to personal ("all" reaches every backend anyway).
 export function parseRegistration(id: string, body: unknown): Backend | string {
-  if (!ID.test(id)) return "id: lowercase letters, digits and '-', at most 40";
+  if (!validId(id)) return "id: lowercase letters and digits, single '-' between them, at most 40";
   if (BACKENDS.some((b) => b.id === id)) return `id: "${id}" is built in`;
   if (!body || typeof body !== "object" || Array.isArray(body)) return "body: a JSON object";
   const b = body as Record<string, unknown>;
@@ -167,7 +168,7 @@ export function parseRegistration(id: string, body: unknown): Backend | string {
   }
   if (b.watchable !== undefined && typeof b.watchable !== "boolean") return "watchable: true or false";
   return {
-    id, title: (b.title as string | undefined) || id, summary: (b.summary as string | undefined) ?? "", url: url.href, token: b.token,
+    id, title: (b.title as string | undefined) || id, summary: (b.summary as string | undefined) || `Tools of ${(b.title as string | undefined) || id}.`, url: url.href, token: b.token,
     profiles: [...new Set(profiles as string[])],
     ...(b.notes ? { notes: b.notes as string } : {}),
     ...(b.callTimeoutMs ? { callTimeoutMs: b.callTimeoutMs as number } : {}),

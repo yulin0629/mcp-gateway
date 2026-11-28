@@ -102,16 +102,15 @@ function parse(text: string, contentType: string): Record<string, unknown> | und
 // upgrade: move to KV with a purge route if stale lists become a problem.
 // Failures are cached too (shorter), so one hanging backend costs a request at most LIST_TIMEOUT_MS once a minute
 // instead of stalling every request.
-const lists = new Map<string, { expires: number; tools?: UpstreamTool[]; error?: string }>();
-// A registration replaced under the same id is another server, so its endpoint and token are part of the key:
-// the old server's readOnlyHint must not decide what may be called on the new one.
-const listKey = (backend: Backend): string => backend.token === undefined ? backend.id : `${backend.id}\n${backend.url ?? ""}\n${backend.token}`;
+// A registration replaced under the same id is another server: an entry made for a different endpoint or token
+// is not used, so the old server's readOnlyHint never decides what may be called on the new one.
+const lists = new Map<string, { expires: number; url?: string; token?: string; tools?: UpstreamTool[]; error?: string }>();
 /** Tests only: forget every cached tool list. */
 export function resetListCache(): void { lists.clear(); }
 
 export async function listTools(env: UpstreamEnv, backend: Backend): Promise<UpstreamTool[]> {
-  const cached = lists.get(listKey(backend));
-  if (cached && cached.expires > Date.now()) {
+  const cached = lists.get(backend.id);
+  if (cached && cached.expires > Date.now() && cached.url === backend.url && cached.token === backend.token) {
     if (cached.tools) return cached.tools;
     throw new UpstreamError(cached.error ?? `${backend.id} is unavailable`);
   }
@@ -129,10 +128,10 @@ export async function listTools(env: UpstreamEnv, backend: Backend): Promise<Ups
     }
   } catch (err) {
     const error = err instanceof Error ? err.message : `${backend.id} is unavailable`;
-    lists.set(listKey(backend), { expires: Date.now() + LIST_FAIL_TTL_MS, error });
+    lists.set(backend.id, { expires: Date.now() + LIST_FAIL_TTL_MS, url: backend.url, token: backend.token, error });
     throw err;
   }
-  lists.set(listKey(backend), { expires: Date.now() + LIST_TTL_MS, tools });
+  lists.set(backend.id, { expires: Date.now() + LIST_TTL_MS, url: backend.url, token: backend.token, tools });
   return tools;
 }
 
