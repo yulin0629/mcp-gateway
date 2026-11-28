@@ -108,6 +108,8 @@ interface FieldBase {
   label: string;
   /** What the value means, for an agent: the parameter description in the JSON Schema and on the form control. */
   description?: string;
+  /** Help text under the control, for the owner. */
+  hint?: string;
   required?: boolean;
 }
 export type Field =
@@ -189,7 +191,7 @@ function check(field: Field, raw: unknown): unknown {
 /** Parses one operation's input from a form body or query string (URLSearchParams) or from decoded JSON. */
 export function parseInput(operation: AdminOp, source: unknown): Result<Record<string, unknown>> {
   const form = source instanceof URLSearchParams;
-  if (!form && (!source || typeof source !== "object" || Array.isArray(source))) return fail("invalid", "body: a JSON object");
+  if (!form && (!source || typeof source !== "object" || Array.isArray(source))) return fail("invalid", "body: a JSON object or a form");
   const record = source as Record<string, unknown>;
   const stray = (form ? [...source.keys()] : Object.keys(record)).find((name) => !operation.fields.some((field) => field.name === name));
   if (stray !== undefined) return fail("invalid", `${stray.slice(0, 40)}: not a field of ${operation.name}`);
@@ -259,17 +261,17 @@ export const OPS: readonly AdminOp[] = [
     name: "register_server", title: "新增或更新伺服器", section: "servers", writes: true, prefill: "server",
     description: "Register an MCP server behind the gateway, or replace the registration that has the same id. Built-in servers cannot be replaced.",
     fields: [
-      { name: "id", kind: "text", max: 40, pattern: "[a-z0-9]+(-[a-z0-9]+)*", required: true, label: "識別碼",
+      { name: "id", kind: "text", max: 40, pattern: "[a-z0-9]+(-[a-z0-9]+)*", required: true, label: "識別碼", hint: "小寫英數字，以單一連字號分隔，最多 40 字元。填已註冊的識別碼會取代該筆註冊。",
         description: "Short name of the server, also the name of its skill, e.g. xmsg or home-nas." },
       { name: "url", kind: "url", max: 512, required: true, label: "MCP 端點網址", description: "The https URL of the server's MCP endpoint." },
-      { name: "token", kind: "secret", max: 2048, label: "Bearer 權杖",
+      { name: "token", kind: "secret", max: 2048, label: "Bearer 權杖", hint: "留空會沿用已儲存的權杖；新增伺服器或變更網址時必須填寫。",
         description: "The Bearer token the gateway sends to the server. Leave out to keep the stored one; a changed URL needs it again." },
       { name: "title", kind: "text", max: 80, label: "名稱", description: "Display name; the id when left out." },
       { name: "summary", kind: "text", max: 300, label: "一行摘要", description: "One line saying what the server's tools do; it becomes the description of its skill." },
       { name: "profiles", kind: "choices", choices: REGISTERED_PROFILES, label: "可使用的工具組",
         description: "The profiles whose connectors may reach the server; personal when left out." },
       { name: "notes", kind: "multiline", max: 1500, label: "技能備註", description: "Usage guidance written into the server's skill." },
-      { name: "callTimeoutMs", kind: "integer", min: 1000, max: 95_000, label: "單次呼叫逾時（毫秒）",
+      { name: "callTimeoutMs", kind: "integer", min: 1000, max: 95_000, label: "單次呼叫逾時（毫秒）", hint: "1000 到 95000；留空為 25000。",
         description: "How long one tool call may take; 25 seconds when left out." },
       { name: "watchable", kind: "boolean", initial: true, label: "允許事件訂閱監看", description: "Whether events may watch this server's read-only tools." },
     ],
@@ -291,8 +293,8 @@ export const OPS: readonly AdminOp[] = [
     description: "Give a connector a label that tells it apart from others of the same chat product, or change which group of servers it reaches.",
     fields: [
       { name: "grant", kind: "grant", required: true, label: "連接器", description: "The id of the connector, from list_connectors." },
-      { name: "label", kind: "text", max: 60, label: "標籤", description: "The owner's name for the connector, e.g. ChatGPT UK. Left out, the label stays." },
-      { name: "profile", kind: "choice", choices: PROFILES, label: "工具組",
+      { name: "label", kind: "text", max: 60, label: "標籤", hint: "留空表示不變更。", description: "The owner's name for the connector, e.g. ChatGPT UK. Left out, the label stays." },
+      { name: "profile", kind: "choice", choices: PROFILES, label: "工具組", hint: "不指定表示不變更。/machines/mcp 的連接器只能是 machines。",
         description: "The group of servers the connector reaches; it must be one the connector's resource allows. Left out, the profile stays." },
     ],
     run: (ctx, { grant, label, profile }) => ctx.grants.update(grant, { label, profile }),
@@ -313,7 +315,7 @@ export const OPS: readonly AdminOp[] = [
     description: "Approve a waiting connection request. Use only for the request whose pairing code the owner confirmed on the screen that started it.",
     fields: [
       { name: "flow", kind: "flow", required: true, label: "連接請求", description: "The id of the request, from list_pending." },
-      { name: "profile", kind: "choice", choices: PROFILES, label: "工具組",
+      { name: "profile", kind: "choice", choices: PROFILES, label: "工具組", hint: "不指定時使用該資源的預設工具組。",
         description: "The group of servers the new connector reaches; the default of the request's resource when left out." },
     ],
     run: (ctx, { flow, profile }) => ctx.flows.approve(flow, profile),
