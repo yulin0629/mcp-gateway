@@ -15,94 +15,9 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
       github.event.pull_request.author_association)
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
     permissions:
       contents: read
       pull-requests: write
-
-    steps:
-      - name: Run Antigravity Code Review via M4 endpoint
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          AGY_REVIEW_TOKEN: ${{ secrets.AGY_REVIEW_TOKEN }}
-          AGY_REVIEW_URL: https://agy-review-m4.yician0629.com
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-        run: |
-          set -euo pipefail
-
-          RAW_DIFF_FILE=$(mktemp)
-          DIFF_FILE=$(mktemp)
-          PAYLOAD_FILE=$(mktemp)
-          trap 'rm -f "$RAW_DIFF_FILE" "$DIFF_FILE" "$PAYLOAD_FILE"' EXIT
-
-          gh pr diff "$PR_NUMBER" -R "$REPO" > "$RAW_DIFF_FILE"
-          head -c 180000 "$RAW_DIFF_FILE" > "$DIFF_FILE"
-          if [ ! -s "$DIFF_FILE" ]; then
-            echo "Empty diff, skipping review."
-            exit 0
-          fi
-
-          jq -n \
-            --arg repo "$REPO" \
-            --argjson pr_number "$PR_NUMBER" \
-            --arg title "$PR_TITLE" \
-            --arg body "$PR_BODY" \
-            --arg base_ref "$BASE_REF" \
-            --arg head_ref "$HEAD_REF" \
-            --rawfile diff "$DIFF_FILE" \
-            '{repo: $repo, pr_number: $pr_number, title: $title, body: $body, base_ref: $base_ref, head_ref: $head_ref, diff: $diff}' \
-            > "$PAYLOAD_FILE"
-
-          SUBMIT=$(curl -sS --fail-with-body \
-            --connect-timeout 10 --max-time 30 \
-            -A "agy-review-ci/1.0" \
-            -H "Authorization: Bearer $AGY_REVIEW_TOKEN" \
-            -H "Content-Type: application/json" \
-            -X POST "$AGY_REVIEW_URL/review" \
-            --data-binary @"$PAYLOAD_FILE")
-
-          JOB_ID=$(echo "$SUBMIT" | jq -er '.job_id')
-          echo "Submitted review job: $JOB_ID"
-
-          CONSECUTIVE_ERRORS=0
-          for i in $(seq 1 60); do
-            sleep 5
-            if ! RES=$(curl -sS --fail-with-body \
-              --connect-timeout 10 --max-time 30 \
-              -A "agy-review-ci/1.0" \
-              -H "Authorization: Bearer $AGY_REVIEW_TOKEN" \
-              "$AGY_REVIEW_URL/jobs/$JOB_ID"); then
-              CONSECUTIVE_ERRORS=$((CONSECUTIVE_ERRORS + 1))
-              echo "::warning::Poll #$i failed ($CONSECUTIVE_ERRORS/3)"
-              if [ "$CONSECUTIVE_ERRORS" -ge 3 ]; then
-                echo "::error::Aborting after 3 consecutive poll failures"
-                exit 1
-              fi
-              continue
-            fi
-            CONSECUTIVE_ERRORS=0
-
-            STATUS=$(echo "$RES" | jq -er '.status')
-            echo "Poll #$i ($((i*5))s): status=$STATUS"
-            if [ "$STATUS" = "done" ]; then
-              REVIEW=$(echo "$RES" | jq -er '.review')
-              DUR=$(echo "$RES" | jq -r '.duration_seconds // "?"')
-              BODY=$(printf '## Antigravity Code Review\n\n%s\n\n<sub>Reviewed via M4 Antigravity CLI (`%ss`)</sub>\n' "$REVIEW" "$DUR")
-              gh pr comment "$PR_NUMBER" -R "$REPO" --body "$BODY"
-              echo "Posted review comment to PR #$PR_NUMBER"
-              exit 0
-            elif [ "$STATUS" = "error" ]; then
-              ERR=$(echo "$RES" | jq -r '.error // "unknown error"')
-              echo "::error::Antigravity review failed: $ERR"
-              exit 1
-            fi
-          done
-
-          echo "::error::Timed out waiting for Antigravity review job $JOB_ID"
-          exit 1
+    uses: yulin0629/ci-workflows/.github/workflows/reusable-agy-review.yml@main
+    secrets:
+      AGY_REVIEW_TOKEN: ${{ secrets.AGY_REVIEW_TOKEN }}
