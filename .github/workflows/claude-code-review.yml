@@ -47,7 +47,7 @@ jobs:
           # The comments are then posted by github-actions[bot].
           github_token: ${{ secrets.GITHUB_TOKEN }}
           claude_args: |
-            --model claude-opus-5-5
+            --model opus
             --max-turns 50
             --disallowedTools "Agent"
             --allowedTools "Read,Glob,Grep,mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
