@@ -28,13 +28,13 @@ active grants on `/mcp` with the same profile. The receiver can subscribe and th
 If the chat and Dot share a grant, this route stays disabled.
 
 Rescan the plugin and have the intended Dot subscribe to `dispatch.requested` with empty arguments.
-Save the subscription ID from that setup as the sender's destination. Keep client confirmation enabled for
+The receiver renews before `refreshBefore` (up to 24 hours). Save the subscription ID from that setup as the sender's destination. Keep client confirmation enabled for
 the write tool. For an explicitly approved handoff, pass that destination as `recipient`, the Linear issue
 UUID as `issue_id`, a fresh UUID as `event_id`, and `authorized: true`. Reuse the UUID on retry.
 The signed event carries the issue UUID. The Dot reads the issue through its own Linear grant.
 
 EventHub pushes immediately, checks both grants before each attempt, and retries transient failures up to
-three total attempts. A duplicate request returns its recorded result for 24 hours. If the receiver accepts
+three total attempts. While the route is active, a duplicate request returns its recorded result for 24 hours. An inactive route cannot confirm a previous delivery. If the receiver accepts
 a request but its acknowledgement is lost, another copy can arrive with the same event ID. Before applying
 a side effect the receiver must recognize that ID, for example from a receipt on the same Linear issue.
 A successful tool result means the callback acknowledged delivery. Check the Dot session separately.

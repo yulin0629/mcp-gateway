@@ -115,6 +115,7 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
     recipient: "sub_111111111111111111111111", issue_id: "7456604e-58ae-4695-accc-e8444095f9ad", event_id: "2c2c2cad-2da4-4877-8ec1-27184a5832e4", authorized: false,
   } });
   assert.equal(refused.result.isError, true);
+  assert.equal(calls.length, 1, "refusal must never forward a second event");
 });
 
 test("work and all profiles reach the work backend", async (t) => {

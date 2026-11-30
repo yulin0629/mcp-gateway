@@ -679,6 +679,13 @@ test("dispatch requires two live grants for the same main resource, generation, 
   f.env.OAUTH_GENERATION = "rotated";
   assert.equal((await access()).status, 403);
   f.env.OAUTH_GENERATION = "test-generation";
+  const key = `family:${sender.family}`;
+  const live = await f.storage.get<any>(key);
+  for (const change of [{ scope: "other" }, { resource: "https://gateway.test/other" }, { expires: 0 }, { revoked: true }]) {
+    await f.storage.put(key, { ...live, ...change });
+    assert.equal((await access()).status, 403);
+  }
+  await f.storage.put(key, live);
   await f.post("/oauth/revoke", { client_id: receiver.client, token: receiver.tokens.refresh_token });
   assert.equal((await access()).status, 403);
 });

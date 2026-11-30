@@ -25,7 +25,7 @@ const echo = (body: any) => Response.json(body.type === "verification" ? { chall
 
 // Backends answer with one read-only tool whose text is state.text; everything else is the webhook receiver.
 function world(t: any) {
-  const state = { text: "v1", hooks: [] as { url: string; redirect: string; body: any }[], receiver: echo as (body: any) => Response | Promise<Response> };
+  const state = { pairActive: true, text: "v1", hooks: [] as { url: string; redirect: string; body: any }[], receiver: echo as (body: any) => Response | Promise<Response> };
   t.mock.method(globalThis, "fetch", async (input: Request | string, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input, init);
     const body = await request.json() as any;
@@ -39,7 +39,7 @@ function world(t: any) {
   });
   const storage = new Storage();
   const hub = new EventHub({ storage }, { ...ENV, EVENT_HUB: {}, OAUTH_STATE: { idFromName: () => "oauth", get: () => ({
-    fetch: async (url: string) => new Response(null, { status: url.endsWith("/internal/dispatch-access") ? 204 : 404 }),
+    fetch: async (url: string) => new Response(null, { status: url.endsWith("/internal/dispatch-access") ? (state.pairActive ? 204 : 403) : 404 }),
   }) } });
   const post = async (path: string, body: unknown) =>
     (await hub.fetch(new Request(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) }))).json() as Promise<any>;
@@ -237,11 +237,11 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   const sender = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace }, { id: "sender", profile: "personal" }), { legacy: "stateless" });
   const issue = crypto.randomUUID();
   const event = crypto.randomUUID();
-  const dispatch = async () => {
+  const dispatch = async (issue_id = issue, event_id = event) => {
     const response = await sender.fetch(new Request("https://gateway.test/mcp", {
       method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
       body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "request_dispatch",
-        arguments: { recipient: subscribed.result.id, issue_id: issue, event_id: event, authorized: true } } }),
+        arguments: { recipient: subscribed.result.id, issue_id, event_id, authorized: true } } }),
     }));
     const raw = await response.text();
     const line = raw.split(/\r?\n/).filter(entry => entry.startsWith("data:")).at(-1);
@@ -250,7 +250,7 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   const started = Date.now();
   assert.equal(JSON.parse((await dispatch()).content[0].text).delivered, true);
   const received = Date.now();
-  assert.equal(JSON.parse((await dispatch()).content[0].text).duplicate, true);
+  assert.equal(JSON.parse((await dispatch(issue.toUpperCase(), event.toUpperCase())).content[0].text).duplicate, true);
   const deliveries = state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME);
   assert.equal(deliveries.length, 1);
   assert.equal(deliveries[0].body.eventId, event);
@@ -296,4 +296,15 @@ test("removing a subscription during a transient failure stops the retry", async
     issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
   assert.equal(sent.result.attempts, 1);
   assert.equal(sent.result.error, "inactive");
+});
+
+
+test("revoking OAuth access after one transient failure prevents another POST", async (t) => {
+  const { state, post, input } = world(t);
+  await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  state.receiver = () => { state.pairActive = false; return new Response(null, { status: 503 }); };
+  const sent = await post("/dispatch", { sender: "sender", profile: "personal", recipient: "target",
+    issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
+  assert.equal(sent.result.error, "inactive");
+  assert.equal(state.hooks.filter(hook => hook.body.name === DISPATCH_EVENT_NAME).length, 1);
 });

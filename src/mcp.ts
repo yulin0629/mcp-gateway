@@ -91,7 +91,7 @@ const writeConfig = {
 const dispatchConfig = {
   annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   _meta: { securitySchemes: SECURITY },
-  description: "Request one explicitly authorized Linear work item for one configured recipient. Call only after the user explicitly authorized this dispatch. The recipient handle is an opaque setup value, and event_id is the idempotency key. The Dot reads the full issue from Linear.",
+  description: "Request one explicitly authorized Linear work item for one configured recipient. Call only after the user explicitly authorized this dispatch. The recipient handle is an opaque setup value, and event_id is the idempotency key. A delivered receipt means the callback acknowledged the event. Verify the recipient session to confirm execution.",
   inputSchema: dispatchToolSchema,
 };
 
@@ -166,7 +166,7 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
   if (canDispatch) {
     server.registerTool("request_dispatch", dispatchConfig, async ({ recipient, issue_id, event_id }) => {
       try {
-        const result = await requestDispatch(env, principal, { recipient, issue_id, event_id });
+        const result = await requestDispatch(env, principal, { recipient, issue_id: issue_id.toLowerCase(), event_id: event_id.toLowerCase() });
         return text(JSON.stringify(result), result.delivered !== true);
       } catch (err) {
         if (err instanceof Error) return text(err.message, true);
