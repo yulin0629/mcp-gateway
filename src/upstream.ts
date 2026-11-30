@@ -36,7 +36,9 @@ export function tokenConfigured(env: UpstreamEnv, backend: Backend): boolean {
 }
 
 let nextId = 0;
-export async function rpc(env: UpstreamEnv, backend: Backend, method: string, params: Record<string, unknown>, name?: string, timeoutMs = TIMEOUT_MS, client?: string): Promise<Record<string, unknown>> {
+export interface DispatchContext { grant: string; write: boolean }
+
+export async function rpc(env: UpstreamEnv, backend: Backend, method: string, params: Record<string, unknown>, name?: string, timeoutMs = TIMEOUT_MS, client?: string, dispatch?: DispatchContext): Promise<Record<string, unknown>> {
   const bearer = token(env, backend);
   const url = endpoint(env, backend);
   if (!bearer || !url) throw new UpstreamError(`${backend.id} is not configured on the gateway`);
@@ -61,6 +63,7 @@ export async function rpc(env: UpstreamEnv, backend: Backend, method: string, pa
     redirect: "manual",
     signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({ jsonrpc: "2.0", id, method, params: { ...params, _meta: {
+      ...(dispatch ? { "devspace/dispatch": dispatch } : {}),
       "io.modelcontextprotocol/protocolVersion": VERSION,
       "io.modelcontextprotocol/clientCapabilities": {},
       "io.modelcontextprotocol/clientInfo": { name: "mcp-gateway", version: "0.1.0" },
@@ -139,6 +142,6 @@ export async function listTools(env: UpstreamEnv, backend: Backend, fresh = fals
   return tools;
 }
 
-export function callTool(env: UpstreamEnv, backend: Backend, name: string, args: Record<string, unknown>, client?: string): Promise<Record<string, unknown>> {
-  return rpc(env, backend, "tools/call", { name, arguments: args }, name, backend.callTimeoutMs, client);
+export function callTool(env: UpstreamEnv, backend: Backend, name: string, args: Record<string, unknown>, client?: string, dispatch?: DispatchContext): Promise<Record<string, unknown>> {
+  return rpc(env, backend, "tools/call", { name, arguments: args }, name, backend.callTimeoutMs, client, dispatch);
 }

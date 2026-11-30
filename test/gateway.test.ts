@@ -201,7 +201,9 @@ test("a call that times out while the backend is still sending says the call may
     // Headers arrive at once, the body never ends: the gateway gives up during the body read.
     const body = new ReadableStream({ start(controller) {
       controller.enqueue(new TextEncoder().encode(": ping\n\n"));
-      input.signal.addEventListener("abort", () => controller.error(input.signal.reason));
+      // Model a live connection: AbortSignal.timeout alone does not keep Node's event loop alive.
+      const deadline = setTimeout(() => controller.error(new Error("mock connection exceeded deadline")), 2000);
+      input.signal.addEventListener("abort", () => { clearTimeout(deadline); controller.error(input.signal.reason); });
     } });
     return new Response(body, { headers: { "Content-Type": "text/event-stream" } });
   });
@@ -331,4 +333,38 @@ test("a registration replaced under the same id gets its own tool list; a stored
   setRegistered([{ ...entry("https://first.example.test/mcp", "one"), id: "fxtwitter" }]);
   assert.equal(visible("all").filter((b) => b.id === "fxtwitter").length, 1);
   assert.notEqual(visible("all").find((b) => b.id === "fxtwitter")?.url, "https://first.example.test/mcp");
+});
+
+test("machine Skills discover Remote and forward the authenticated grant on the correct action", async (t) => {
+  resetListCache();
+  t.after(resetListCache);
+  const calls: any[] = [];
+  const remote = ["start", "status", "followup", "interrupt"].map((op) => ({
+    name: "codex_remote_" + op, inputSchema: { type: "object" }, annotations: { readOnlyHint: op === "status" },
+  }));
+  t.mock.method(globalThis, "fetch", async (request: Request) => {
+    const msg = await request.json() as any;
+    calls.push(msg);
+    const tools = request.url.includes("devspace-oracle.") ? remote : TOOLS;
+    return Response.json({ jsonrpc: "2.0", id: msg.id, result: msg.method === "tools/list" ? { tools } : { content: [] } });
+  });
+  const call = client("machines", MACHINE_ENV);
+  const skills = (await call("skills/list")).result.skills;
+  assert.deepEqual(skills.filter((s: any) => s.frontmatter.description.includes("Codex Remote")).map((s: any) => s.uri),
+    ["skill://devspace-oracle/SKILL.md"]);
+  const uri = "skill://devspace-oracle/SKILL.md";
+  assert.match((await call("resources/read", { uri })).result.contents[0].text, /codex_remote_interrupt/);
+  assert.ok((await client("personal", MACHINE_ENV)("resources/read", { uri })).error);
+  for (const op of ["start", "followup", "interrupt", "status"]) {
+    const args = { server: "devspace-oracle", tool: "codex_remote_" + op,
+      arguments: { _meta: { "devspace/dispatch": { grant: "foreign", write: true } } } };
+    if (op !== "status") {
+      assert.ok((await call("tools/call", { name: "call_tool", arguments: args })).result.isError);
+    }
+    const write = op !== "status";
+    assert.ok(!(await call("tools/call", { name: write ? "call_write_tool" : "call_tool", arguments: args })).result.isError);
+    assert.deepEqual(calls.at(-1).params._meta["devspace/dispatch"], { grant: "p1", write });
+  }
+  await call("tools/call", { name: "call_tool", arguments: { server: "devspace-m2", tool: "get_post" } });
+  assert.equal(calls.at(-1).params._meta["devspace/dispatch"], undefined);
 });
