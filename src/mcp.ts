@@ -4,7 +4,7 @@ import { SkillsExtension, skillEntry } from "@modelcontextprotocol/server/ext/sk
 import { z } from "zod";
 import { visible } from "./backends.ts";
 import type { Backend } from "./backends.ts";
-import { registerEvents } from "./events.ts";
+import { dispatchToolSchema, requestDispatch, registerEvents } from "./events.ts";
 import type { Principal } from "./oauth.ts";
 import { UpstreamError, callTool, configured, listTools } from "./upstream.ts";
 import type { UpstreamEnv, UpstreamTool } from "./upstream.ts";
@@ -88,10 +88,17 @@ const writeConfig = {
   description: "Call a tool that creates, updates or sends something on a server behind this gateway (search_tools marks these as writes).",
   inputSchema: callSchema,
 };
+const dispatchConfig = {
+  annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  _meta: { securitySchemes: SECURITY },
+  description: "Request one explicitly authorized Linear work item for one configured recipient. Call only after the user explicitly authorized this dispatch. The recipient handle is an opaque setup value, and event_id is the idempotency key. The Dot reads the full issue from Linear.",
+  inputSchema: dispatchToolSchema,
+};
 
 export async function createServer(env: UpstreamEnv, principal: Principal): Promise<McpServer> {
+  const canDispatch = principal.profile !== "machines" && !!env.EVENT_HUB;
   const server = new McpServer({ name: "mcp-gateway", version: "0.1.0" }, {
-    instructions: "This gateway fronts several MCP servers. Call search_tools to see the catalog and argument schemas, then call_tool (read-only) or call_write_tool (writes). Each server also has a skill with usage notes.",
+    instructions: `This gateway fronts several MCP servers. Call search_tools to see the catalog and argument schemas, then call_tool (read-only) or call_write_tool (writes). Each server also has a skill with usage notes.${canDispatch ? " request_dispatch is a destructive, explicitly authorized handoff to one configured recipient." : ""}`,
   });
   // A backend is listed only when a request needs it, so a slow or sleeping backend delays only the requests
   // that touch it: one backend for a call, all of them for search and the skills listing. Kept per request.
@@ -156,10 +163,21 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
   };
   server.registerTool("call_tool", callConfig, forward(false));
   server.registerTool("call_write_tool", writeConfig, forward(true));
+  if (canDispatch) {
+    server.registerTool("request_dispatch", dispatchConfig, async ({ recipient, issue_id, event_id, metadata }) => {
+      try {
+        const result = await requestDispatch(env, principal, { recipient, issueId: issue_id, eventId: event_id, metadata: metadata ?? {} });
+        return text(JSON.stringify(result));
+      } catch (err) {
+        if (err instanceof Error) return text(err.message, true);
+        throw err;
+      }
+    });
+  }
 
   // Advertise the top-level OpenAI auth contract as well as its _meta mirror.
   server.server.setRequestHandler("tools/list", () => ({
-    tools: ([["search_tools", searchConfig], ["call_tool", callConfig], ["call_write_tool", writeConfig]] as const).map(([name, config]) => ({
+    tools: ([["search_tools", searchConfig], ["call_tool", callConfig], ["call_write_tool", writeConfig], ...(canDispatch ? [["request_dispatch", dispatchConfig] as const] : [])] as const).map(([name, config]) => ({
       name, description: config.description,
       inputSchema: z.toJSONSchema(config.inputSchema, { io: "input" }) as Tool["inputSchema"],
       annotations: config.annotations,

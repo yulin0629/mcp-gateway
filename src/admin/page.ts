@@ -62,7 +62,7 @@ function choices(view: DashboardView, kind: IdKind): { id: string; label: string
     case "grant": return view.connectors.filter((g) => !g.revoked)
       .map((g) => entry(g.id, [g.label ?? g.clientName, g.tag, g.profile, short(g.id)].filter(Boolean).join(" · "), g));
     case "flow": return view.pending.map((f) => entry(f.id, `${pairing(f.pairingCode)} · ${f.clientName}（${f.redirectOrigin}）`, f));
-    case "subscription": return view.subscriptions.map((s) => entry(s.id, `${s.server}.${s.tool} → ${s.callbackOrigin} · ${short(s.id)}`, s));
+    case "subscription": return view.subscriptions.map((s) => entry(s.id, `${s.event === "dispatch.requested" ? `${s.event} · ${s.recipient}` : `${s.server}.${s.tool}`} → ${s.callbackOrigin} · ${short(s.id)}`, s));
   }
 }
 
@@ -167,10 +167,11 @@ function flowRow(f: PendingFlowView, now: number): string[] {
 }
 function subscriptionRow(s: SubscriptionView, view: DashboardView): string[] {
   const grant = view.connectors.find((g) => g.id === s.grant);
-  const args = JSON.stringify(s.arguments);
+  const label = s.event === "dispatch.requested" ? `${s.event} · ${s.recipient ?? ""}` : `${s.server}.${s.tool}`;
+  const args = JSON.stringify(s.event === "dispatch.requested" ? { recipient: s.recipient } : s.arguments);
   return [
-    `${code(`${s.server}.${s.tool}`)} <small>${e(args.length > 120 ? `${args.slice(0, 120)}…` : args)}</small> ${code(short(s.id))}`,
-    `${e(grant ? grant.label ?? grant.clientName : "已不存在")} ${code(short(s.grant))}`, code(s.callbackOrigin), `${s.intervalMinutes} 分鐘`,
+    `${code(label)} <small>${e(args.length > 120 ? `${args.slice(0, 120)}…` : args)}</small> ${code(short(s.id))}`,
+    `${e(grant ? grant.label ?? grant.clientName : "已不存在")} ${code(short(s.grant))}`, code(s.callbackOrigin), s.event === "dispatch.requested" ? "即時" : `${s.intervalMinutes} 分鐘`,
     when(s.nextRunAt, view.now), when(s.expiresAt, view.now), s.lastDeliveryAt ? when(Date.parse(s.lastDeliveryAt), view.now) : "尚未送達",
     s.lastError ? `<span lang="en">${e(s.lastError)}</span>${s.failedSince ? `（${when(Date.parse(s.failedSince), view.now)}起）` : ""}` : "無",
   ];
@@ -198,7 +199,7 @@ export function renderDashboard(view: DashboardView): string {
     servers: view.servers.map((s) => ({ id: s.id, name: `${s.title}（${s.id}）`, cells: serverRow(s) })),
     connectors: view.connectors.map((g) => ({ id: g.id, name: `${g.label ?? g.clientName}（${short(g.id)}）`, cells: grantRow(g, view.now) })),
     pending: view.pending.map((f) => ({ id: f.id, name: `${pairing(f.pairingCode)} ${f.clientName}`, cells: flowRow(f, view.now) })),
-    subscriptions: view.subscriptions.map((s) => ({ id: s.id, name: `${s.server}.${s.tool}（${short(s.id)}）`, cells: subscriptionRow(s, view) })),
+    subscriptions: view.subscriptions.map((s) => ({ id: s.id, name: `${s.event === "dispatch.requested" ? s.event : `${s.server}.${s.tool}`}（${short(s.id)}）`, cells: subscriptionRow(s, view) })),
   };
   const notice = !view.notice ? ""
     : view.notice.failure

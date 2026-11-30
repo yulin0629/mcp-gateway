@@ -88,6 +88,35 @@ test("modern era: discover, fixed tool list, search and call", async (t) => {
   assert.equal(hidden.result.isError, true, "a backend outside the profile is unknown");
 });
 
+test("request_dispatch is a destructive, explicitly authorized gateway tool", async (t) => {
+  const calls: { path: string; body: any }[] = [];
+  const env = {
+    ...ENV,
+    EVENT_HUB: {
+      idFromName: () => "events",
+      get: () => ({ fetch: async (url: string, init?: RequestInit) => {
+        calls.push({ path: new URL(url).pathname, body: JSON.parse(String(init?.body)) });
+        return Response.json({ result: { eventId: "dispatch-1", delivered: true, duplicate: false, attempts: 1 } });
+      } }),
+    },
+  };
+  const call = client("personal", env);
+  const listed = await call("tools/list");
+  assert.deepEqual(listed.result.tools.map((tool: any) => tool.name), ["search_tools", "call_tool", "call_write_tool", "request_dispatch"]);
+  assert.equal(listed.result.tools.at(-1).annotations.destructiveHint, true);
+  const sent = await call("tools/call", { name: "request_dispatch", arguments: {
+    recipient: "dot-recipient-opaque-4", issue_id: "YIC-458", event_id: "dispatch-1", metadata: { source: "test" }, authorized: true,
+  } });
+  assert.equal(sent.result.content[0].text, JSON.stringify({ eventId: "dispatch-1", delivered: true, duplicate: false, attempts: 1 }));
+  assert.deepEqual(calls, [{ path: "/dispatch", body: {
+    recipient: "dot-recipient-opaque-4", issueId: "YIC-458", eventId: "dispatch-1", metadata: { source: "test" }, sender: "p1", profile: "personal",
+  } }]);
+  const refused = await call("tools/call", { name: "request_dispatch", arguments: {
+    recipient: "dot-recipient-opaque-4", issue_id: "YIC-458", event_id: "dispatch-2", authorized: false,
+  } });
+  assert.equal(refused.result.isError, true);
+});
+
 test("work and all profiles reach the work backend", async (t) => {
   backend(t, { text: "v1", calls: [] });
   for (const profile of ["work", "all"]) {

@@ -8,14 +8,22 @@ for shell on the owner's machines (see below).
 
 ## What a client sees
 
-- **Three fixed tools.** `search_tools` (catalog and argument schemas), `call_tool` (read-only tools),
-  `call_write_tool` (tools that change something). The list never changes, so clients that freeze the
-  tool list at connect time still reach every backend, and the context cost stays constant.
+- **Fixed tools.** `search_tools` (catalog and argument schemas), `call_tool` (read-only tools), and
+  `call_write_tool` (tools that change something) are always present. When the EventHub binding is available
+  to a non-machine grant, `request_dispatch` is also present for explicit Linear handoffs. The backend tool
+  list never changes, so clients that freeze it at connect time still reach every backend.
 - **Skills** (`io.modelcontextprotocol/skills`). One skill per backend, generated from its live tool list
   plus the notes in `src/backends.ts`. Clients load a skill only when they need that backend.
-- **Events** (`io.modelcontextprotocol/events`). One event type, `tool_result.changed`: watch a read-only
-  backend tool with fixed arguments and fire when its result changes. Delivery by poll (stateless, the
-  cursor is the result hash) or webhook (signed with Standard Webhooks, checked on a Durable Object alarm).
+- **Events** (`io.modelcontextprotocol/events`). `tool_result.changed` watches a read-only backend tool with
+  fixed arguments and fires when its result changes. Delivery by poll (stateless, the cursor is the result hash)
+  or webhook (signed with Standard Webhooks, checked on a Durable Object alarm). `dispatch.requested` is a
+  webhook-only event for one explicitly authorized Linear handoff. The sender calls the destructive
+  `request_dispatch` tool with an opaque recipient handle, a Linear issue id, and a stable `event_id`. The event
+  carries only that issue id, event id, and small non-sensitive metadata. EventHub permits one active dispatch
+  recipient, enforces profile isolation, deduplicates event ids for 24 hours, and retries transient delivery
+  failures three times with bounded backoff. Configure the Dot's subscription with a random opaque recipient
+  handle, then provide that handle to the explicitly authorized sender through its normal connector setup.
+  Revoking a grant or changing its profile deletes its subscriptions.
   The whole result is compared, so a tool whose output carries live counters (Reddit scores) fires on
   almost every check. Revoking a grant from the admin dashboard, or changing its profile there, deletes its
   webhook subscriptions at once (one that is being created at that moment can survive: it shows in the dashboard's

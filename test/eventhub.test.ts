@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { createServer } from "../src/mcp.ts";
-import { EventHub } from "../src/events.ts";
+import { DISPATCH_EVENT_NAME, EventHub } from "../src/events.ts";
 
 // Map-backed stand-in for Durable Object storage; values are cloned like the real one.
 class Storage {
@@ -179,4 +179,81 @@ test("subscription ids belong to the grant and ignore how defaults are spelled",
   const short = await subscribe("p1", { server: "fxtwitter", tool: "get_post" });
   assert.equal(await subscribe("p1", { server: "fxtwitter", tool: "get_post", arguments: {}, interval_minutes: 15 }), short);
   assert.notEqual(await subscribe("p2", { server: "fxtwitter", tool: "get_post" }), short);
+});
+
+test("dispatch delivers immediately to one authorized recipient and deduplicates retries", async (t) => {
+  const { state, storage, post, input } = world(t);
+  const recipient = "dot-recipient-opaque-1";
+  const dispatchInput = input("dispatch_sub", { eventName: DISPATCH_EVENT_NAME, args: { recipient }, hash: "" });
+  assert.ok((await post("/subscribe", dispatchInput)).result);
+  const before = state.hooks.length;
+  const request = { sender: "sender", profile: "personal", recipient, issueId: "YIC-458", eventId: "dispatch-1", metadata: { source: "test" } };
+  const sent = await post("/dispatch", request);
+  assert.deepEqual(sent.result, { eventId: "dispatch-1", delivered: true, duplicate: false, attempts: 1 });
+  assert.equal(state.hooks.length, before + 1);
+  const event = state.hooks.at(-1)!.body;
+  assert.deepEqual(event.data, { issue_id: "YIC-458", event_id: "dispatch-1", metadata: { source: "test" } });
+  assert.equal(event.name, DISPATCH_EVENT_NAME);
+  assert.equal(event.eventId, "dispatch-1");
+
+  const duplicate = await post("/dispatch", request);
+  assert.deepEqual(duplicate.result, { eventId: "dispatch-1", delivered: true, duplicate: true, attempts: 1 });
+  assert.equal(state.hooks.length, before + 1, "the same event id cannot trigger a second delivery");
+
+  const refused = await post("/dispatch", { ...request, profile: "work", eventId: "dispatch-2" });
+  assert.equal(refused.error.code, -32602);
+  assert.equal(state.hooks.length, before + 1, "a sender from another profile cannot reach the recipient");
+  assert.equal(storage.map.get("sub:dispatch_sub").lastError, null);
+});
+
+test("the MCP event contract lists and subscribes to dispatch.requested without touching a backend", async (t) => {
+  const { state, storage, hub } = world(t);
+  const namespace = { idFromName: () => "events", get: () => ({ fetch: (url: string, init?: RequestInit) => hub.fetch(new Request(url, init)) }) };
+  const handler = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace }, { id: "dot-grant", profile: "personal" }), { legacy: "stateless" });
+  let id = 0;
+  const call = async (method: string, params: Record<string, unknown>) => {
+    const response = await handler.fetch(new Request("https://gateway.test/mcp", {
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params: { ...params, _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } } }),
+    }));
+    const text = await response.text();
+    const line = text.split(/\r?\n/).filter((entry) => entry.startsWith("data:")).at(-1);
+    return JSON.parse(line ? line.slice(5) : text) as any;
+  };
+  const listed = await call("events/list", {});
+  assert.deepEqual(listed.result.events.map((event: any) => event.name), ["tool_result.changed", DISPATCH_EVENT_NAME]);
+  const subscribed = await call("events/subscribe", {
+    name: DISPATCH_EVENT_NAME,
+    arguments: { recipient: "dot-recipient-opaque-mcp" },
+    delivery: { mode: "webhook", url: "https://receiver.example.com/hook", secret: SECRET },
+  });
+  assert.ok(subscribed.result.id);
+  assert.equal(storage.map.get(`sub:${subscribed.result.id}`).eventName, DISPATCH_EVENT_NAME);
+  assert.equal(state.hooks.at(-1)!.body.type, "verification");
+});
+
+test("dispatch retries transient delivery failures at most three times and reports the failure", async (t) => {
+  const { state, storage, post, input } = world(t);
+  const recipient = "dot-recipient-opaque-2";
+  assert.ok((await post("/subscribe", input("dispatch_sub", { eventName: DISPATCH_EVENT_NAME, args: { recipient }, hash: "" }))).result);
+  const before = state.hooks.length;
+  state.receiver = () => new Response("down", { status: 503 });
+  const failed = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issueId: "YIC-458", eventId: "dispatch-2", metadata: {} });
+  assert.deepEqual(failed.result, { eventId: "dispatch-2", delivered: false, duplicate: false, attempts: 3, error: "http_5xx" });
+  assert.equal(state.hooks.length, before + 3);
+  assert.equal(storage.map.get("sub:dispatch_sub").lastError, "http_5xx");
+  const duplicate = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issueId: "YIC-458", eventId: "dispatch-2", metadata: {} });
+  assert.deepEqual(duplicate.result, { eventId: "dispatch-2", delivered: false, duplicate: true, attempts: 3, error: "http_5xx" });
+  assert.equal(state.hooks.length, before + 3);
+});
+
+test("a dispatch recipient is isolated to one active subscription and expires", async (t) => {
+  const { storage, post, input } = world(t);
+  const recipient = "dot-recipient-opaque-3";
+  assert.ok((await post("/subscribe", input("dispatch_a", { eventName: DISPATCH_EVENT_NAME, args: { recipient }, hash: "" }))).result);
+  const second = await post("/subscribe", input("dispatch_b", { eventName: DISPATCH_EVENT_NAME, args: { recipient }, hash: "" }));
+  assert.equal(second.error.code, -32602);
+  await storage.put("sub:dispatch_a", { ...storage.map.get("sub:dispatch_a"), expires: Date.now() - 1 });
+  const expired = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issueId: "YIC-458", eventId: "dispatch-3", metadata: {} });
+  assert.equal(expired.error.code, -32602);
 });
