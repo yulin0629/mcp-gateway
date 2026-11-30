@@ -19,7 +19,7 @@ class Storage {
   subs() { return [...this.map.keys()].filter((k) => k.startsWith("sub:")); }
 }
 
-const ENV = { FXTWITTER_TOKEN: "fx-token" };
+const ENV = { FXTWITTER_TOKEN: "fx-token", DISPATCH_RECEIVER_GRANT: "p1", DISPATCH_SENDER_GRANT: "sender" };
 const SECRET = "whsec_" + btoa("k".repeat(32));
 const echo = (body: any) => Response.json(body.type === "verification" ? { challenge: body.challenge } : {});
 
@@ -38,7 +38,9 @@ function world(t: any) {
     return state.receiver(body);
   });
   const storage = new Storage();
-  const hub = new EventHub({ storage }, ENV);
+  const hub = new EventHub({ storage }, { ...ENV, EVENT_HUB: {}, OAUTH_STATE: { idFromName: () => "oauth", get: () => ({
+    fetch: async (url: string) => new Response(null, { status: url.endsWith("/internal/dispatch-access") ? 204 : 404 }),
+  }) } });
   const post = async (path: string, body: unknown) =>
     (await hub.fetch(new Request(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) }))).json() as Promise<any>;
   const input = (id: string, over: Record<string, unknown> = {}) => ({
@@ -183,16 +185,16 @@ test("subscription ids belong to the grant and ignore how defaults are spelled",
 
 test("dispatch delivers immediately to one authorized recipient and deduplicates retries", async (t) => {
   const { state, storage, post, input } = world(t);
-  const recipient = "dot-recipient-opaque-1";
-  const dispatchInput = input("dispatch_sub", { eventName: DISPATCH_EVENT_NAME, args: { recipient }, hash: "" });
+  const recipient = "dispatch_sub";
+  const dispatchInput = input("dispatch_sub", { eventName: DISPATCH_EVENT_NAME, args: {}, hash: "" });
   assert.ok((await post("/subscribe", dispatchInput)).result);
   const before = state.hooks.length;
-  const request = { sender: "sender", profile: "personal", recipient, issueId: "YIC-458", eventId: "dispatch-1", metadata: { source: "test" } };
+  const request = { sender: "sender", profile: "personal", recipient, issue_id: "YIC-458", event_id: "dispatch-1" };
   const sent = await post("/dispatch", request);
   assert.deepEqual(sent.result, { eventId: "dispatch-1", delivered: true, duplicate: false, attempts: 1 });
   assert.equal(state.hooks.length, before + 1);
   const event = state.hooks.at(-1)!.body;
-  assert.deepEqual(event.data, { issue_id: "YIC-458", event_id: "dispatch-1", metadata: { source: "test" } });
+  assert.deepEqual(event.data, { issue_id: "YIC-458" });
   assert.equal(event.name, DISPATCH_EVENT_NAME);
   assert.equal(event.eventId, "dispatch-1");
 
@@ -200,7 +202,9 @@ test("dispatch delivers immediately to one authorized recipient and deduplicates
   assert.deepEqual(duplicate.result, { eventId: "dispatch-1", delivered: true, duplicate: true, attempts: 1 });
   assert.equal(state.hooks.length, before + 1, "the same event id cannot trigger a second delivery");
 
-  const refused = await post("/dispatch", { ...request, profile: "work", eventId: "dispatch-2" });
+  const stranger = await post("/dispatch", { ...request, sender: "different-grant", event_id: "other-event" });
+  assert.ok(stranger.error, "a different grant with the same profile cannot dispatch");
+  const refused = await post("/dispatch", { ...request, profile: "work", event_id: "dispatch-2" });
   assert.equal(refused.error.code, -32602);
   assert.equal(state.hooks.length, before + 1, "a sender from another profile cannot reach the recipient");
   assert.equal(storage.map.get("sub:dispatch_sub").lastError, null);
@@ -209,7 +213,7 @@ test("dispatch delivers immediately to one authorized recipient and deduplicates
 test("the MCP event contract lists and subscribes to dispatch.requested without touching a backend", async (t) => {
   const { state, storage, hub } = world(t);
   const namespace = { idFromName: () => "events", get: () => ({ fetch: (url: string, init?: RequestInit) => hub.fetch(new Request(url, init)) }) };
-  const handler = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace }, { id: "dot-grant", profile: "personal" }), { legacy: "stateless" });
+  const handler = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace }, { id: "p1", profile: "personal" }), { legacy: "stateless" });
   let id = 0;
   const call = async (method: string, params: Record<string, unknown>) => {
     const response = await handler.fetch(new Request("https://gateway.test/mcp", {
@@ -224,36 +228,72 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   assert.deepEqual(listed.result.events.map((event: any) => event.name), ["tool_result.changed", DISPATCH_EVENT_NAME]);
   const subscribed = await call("events/subscribe", {
     name: DISPATCH_EVENT_NAME,
-    arguments: { recipient: "dot-recipient-opaque-mcp" },
+    arguments: {},
     delivery: { mode: "webhook", url: "https://receiver.example.com/hook", secret: SECRET },
   });
   assert.ok(subscribed.result.id);
   assert.equal(storage.map.get(`sub:${subscribed.result.id}`).eventName, DISPATCH_EVENT_NAME);
   assert.equal(state.hooks.at(-1)!.body.type, "verification");
+  const sender = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace }, { id: "sender", profile: "personal" }), { legacy: "stateless" });
+  const issue = crypto.randomUUID();
+  const event = crypto.randomUUID();
+  const dispatch = async () => {
+    const response = await sender.fetch(new Request("https://gateway.test/mcp", {
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "request_dispatch",
+        arguments: { recipient: subscribed.result.id, issue_id: issue, event_id: event, authorized: true } } }),
+    }));
+    const raw = await response.text();
+    const line = raw.split(/\r?\n/).filter(entry => entry.startsWith("data:")).at(-1);
+    return JSON.parse(line ? line.slice(5) : raw).result;
+  };
+  const started = Date.now();
+  assert.equal(JSON.parse((await dispatch()).content[0].text).delivered, true);
+  const received = Date.now();
+  assert.equal(JSON.parse((await dispatch()).content[0].text).duplicate, true);
+  const deliveries = state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME);
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].body.eventId, event);
+  assert.deepEqual(deliveries[0].body.data, { issue_id: issue });
+  t.diagnostic(JSON.stringify({ isolatedCallback: true, event, issue, started, received }));
+
 });
 
 test("dispatch retries transient delivery failures at most three times and reports the failure", async (t) => {
   const { state, storage, post, input } = world(t);
-  const recipient = "dot-recipient-opaque-2";
-  assert.ok((await post("/subscribe", input("dispatch_sub", { eventName: DISPATCH_EVENT_NAME, args: { recipient }, hash: "" }))).result);
+  const recipient = "dispatch_sub";
+  assert.ok((await post("/subscribe", input("dispatch_sub", { eventName: DISPATCH_EVENT_NAME, args: {}, hash: "" }))).result);
   const before = state.hooks.length;
   state.receiver = () => new Response("down", { status: 503 });
-  const failed = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issueId: "YIC-458", eventId: "dispatch-2", metadata: {} });
+  const failed = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issue_id: "YIC-458", event_id: "dispatch-2" });
   assert.deepEqual(failed.result, { eventId: "dispatch-2", delivered: false, duplicate: false, attempts: 3, error: "http_5xx" });
   assert.equal(state.hooks.length, before + 3);
   assert.equal(storage.map.get("sub:dispatch_sub").lastError, "http_5xx");
-  const duplicate = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issueId: "YIC-458", eventId: "dispatch-2", metadata: {} });
+  const duplicate = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issue_id: "YIC-458", event_id: "dispatch-2" });
   assert.deepEqual(duplicate.result, { eventId: "dispatch-2", delivered: false, duplicate: true, attempts: 3, error: "http_5xx" });
   assert.equal(state.hooks.length, before + 3);
 });
 
-test("a dispatch recipient is isolated to one active subscription and expires", async (t) => {
+test("an expired dispatch subscription never falls through to another live subscription", async (t) => {
   const { storage, post, input } = world(t);
-  const recipient = "dot-recipient-opaque-3";
-  assert.ok((await post("/subscribe", input("dispatch_a", { eventName: DISPATCH_EVENT_NAME, args: { recipient }, hash: "" }))).result);
-  const second = await post("/subscribe", input("dispatch_b", { eventName: DISPATCH_EVENT_NAME, args: { recipient }, hash: "" }));
-  assert.equal(second.error.code, -32602);
+  const recipient = "dispatch_a";
+  assert.ok((await post("/subscribe", input("dispatch_a", { eventName: DISPATCH_EVENT_NAME, args: {}, hash: "" }))).result);
+  const second = await post("/subscribe", input("dispatch_b", { eventName: DISPATCH_EVENT_NAME, args: {}, hash: "" }));
+  assert.ok(second.result);
   await storage.put("sub:dispatch_a", { ...storage.map.get("sub:dispatch_a"), expires: Date.now() - 1 });
-  const expired = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issueId: "YIC-458", eventId: "dispatch-3", metadata: {} });
+  const expired = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issue_id: "YIC-458", event_id: "dispatch-3" });
   assert.equal(expired.error.code, -32602);
+});
+
+test("removing a subscription during a transient failure stops the retry", async (t) => {
+  const { state, post, input } = world(t);
+  await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  state.receiver = async () => {
+    await post("/unsubscribe", { id: "target" });
+    return new Response(null, { status: 503 });
+  };
+  const sent = await post("/dispatch", { sender: "sender", profile: "personal", recipient: "target",
+    issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
+  assert.equal(sent.result.attempts, 1);
+  assert.equal(sent.result.error, "inactive");
 });

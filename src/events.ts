@@ -1,14 +1,13 @@
 // MCP Events extension (SEP-3415) for the gateway.
 //
 // The gateway exposes the existing tool_result.changed watcher and a small, explicit dispatch.requested
-// source. The former keeps its stateless poll path. The latter is webhook-only because ChatGPT's Events
-// integration accepts webhook delivery and uses it to wake the subscribed Dot.
+// source. Dispatch delivers to one subscribed callback and returns its HTTP acknowledgement.
 import { ProtocolError } from "@modelcontextprotocol/server";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { visible } from "./backends.ts";
 import type { Principal } from "./oauth.ts";
-import { digest, loadRegistered } from "./oauth.ts";
+import { digest, loadRegistered, oauthStub, ISSUER } from "./oauth.ts";
 import { callTool, configured, listTools } from "./upstream.ts";
 import type { UpstreamEnv } from "./upstream.ts";
 
@@ -23,9 +22,7 @@ const DEFAULT_INTERVAL_MIN = 15;
 const MAX_TEXT = 4000;
 const TTL_MS = 24 * 60 * 60 * 1000;
 const VERIFIED_MS = 24 * 60 * 60 * 1000;
-const DISPATCH_RECORD_MS = 24 * 60 * 60 * 1000;
-const DISPATCH_MAX_ATTEMPTS = 3;
-const DISPATCH_RETRY_DELAYS_MS = [0, 100, 250] as const;
+const DISPATCH_RETRY_DELAYS_MS = [0, 1000, 2000] as const;
 // debt: ceiling: 20 webhook subscriptions per grant, each watched backend is checked at most every 5 minutes;
 // upgrade: per-backend budgets if a paid upstream (Reddit) starts to cost real money.
 const MAX_SUBSCRIPTIONS = 20;
@@ -38,30 +35,22 @@ const argsSchema = z.object({
 });
 type WatchArgs = z.infer<typeof argsSchema> & { arguments: Record<string, unknown>; interval_minutes: number };
 
-const recipientSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9._~-]+$/);
-const eventIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9._~-]+$/);
-const issueIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9._~-]+$/);
-const metadataSchema = z.record(z.string().max(64), z.union([z.string().max(256), z.number(), z.boolean()]))
-  .superRefine((value, ctx) => {
-    if (Object.keys(value).length > 16 || JSON.stringify(value).length > 2048) {
-      ctx.addIssue({ code: "custom", message: "metadata is too large" });
-    }
-  });
-const dispatchArgsSchema = z.object({ recipient: recipientSchema });
+const dispatchArgsSchema = z.strictObject({});
 type DispatchArgs = z.infer<typeof dispatchArgsSchema>;
-const dispatchRequestSchema = z.object({ recipient: recipientSchema, issueId: issueIdSchema, eventId: eventIdSchema, metadata: metadataSchema });
-export const dispatchToolSchema = z.object({
-  recipient: recipientSchema.describe("Opaque recipient handle from the Dot's dispatch subscription"),
-  issue_id: issueIdSchema.describe("Linear issue identifier, for example YIC-458"),
-  event_id: eventIdSchema.describe("Stable idempotency key for this dispatch"),
-  metadata: metadataSchema.optional().describe("Small non-sensitive metadata only. Do not put task instructions or issue contents here."),
-  authorized: z.literal(true).describe("Must be true only when the user explicitly authorized this dispatch"),
+export const dispatchToolSchema = z.strictObject({
+  recipient: z.string().regex(/^sub_[A-Za-z0-9_-]{24}$/).describe("Verified subscription ID of the intended recipient"),
+  issue_id: z.uuid().describe("Linear issue UUID"),
+  event_id: z.uuid().describe("Unique dispatch UUID; reuse it when retrying this handoff"),
+  authorized: z.literal(true).describe("Confirm only a handoff explicitly approved by the user"),
 });
-export interface DispatchRequest {
-  recipient: string;
-  issueId: string;
-  eventId: string;
-  metadata: Record<string, string | number | boolean>;
+type DispatchRequest = Omit<z.infer<typeof dispatchToolSchema>, "authorized">;
+
+// Pairing is owner-controlled. A receiving connector cannot publish another handoff.
+export function dispatchRole(env: UpstreamEnv, principal: Principal) {
+  if (!env.EVENT_HUB || !env.DISPATCH_SENDER_GRANT || !env.DISPATCH_RECEIVER_GRANT ||
+      env.DISPATCH_SENDER_GRANT === env.DISPATCH_RECEIVER_GRANT || principal.profile === "machines") return;
+  if (principal.id === env.DISPATCH_SENDER_GRANT) return "sender";
+  if (principal.id === env.DISPATCH_RECEIVER_GRANT) return "receiver";
 }
 type EventArgs = WatchArgs | DispatchArgs;
 type EventName = typeof EVENT_NAME | typeof DISPATCH_EVENT_NAME;
@@ -99,22 +88,13 @@ export function dispatchEventDefinition() {
     name: DISPATCH_EVENT_NAME,
     description: "Requests one explicitly authorized Linear work item for one previously configured recipient. The recipient's active webhook receives the opaque issue id and event id.",
     delivery: ["webhook"],
-    inputSchema: {
-      type: "object",
-      properties: {
-        recipient: { type: "string", description: "Opaque recipient handle from the Dot's event subscription" },
-      },
-      required: ["recipient"],
-      additionalProperties: false,
-    },
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
     payloadSchema: {
       type: "object",
       properties: {
         issue_id: { type: "string", description: "Linear issue identifier" },
-        event_id: { type: "string", description: "Stable idempotency key for this dispatch" },
-        metadata: { type: "object", additionalProperties: { oneOf: [{ type: "string" }, { type: "number" }, { type: "boolean" }] } },
       },
-      required: ["issue_id", "event_id"],
+      required: ["issue_id"],
       additionalProperties: false,
     },
   };
@@ -202,22 +182,31 @@ export async function sign(key: Uint8Array, id: string, timestamp: string, body:
 }
 
 type DeliveryError = "connection_refused" | "timeout" | "http_4xx" | "http_429" | "http_5xx" | "challenge_failed";
-async function post(sub: { id: string; url: string; secret: string }, messageId: string, payload: unknown): Promise<{ ok: true; body: string } | { ok: false; reason: DeliveryError }> {
+type SigningRotation = { secret: string; until: number };
+async function post(sub: { id: string; url: string; secret: string; rotation?: SigningRotation }, messageId: string, payload: unknown, verify = false): Promise<{ ok: true; body: string } | { ok: false; reason: DeliveryError }> {
   const key = validSecret(sub.secret);
   if (!key || !validCallback(sub.url)) return { ok: false, reason: "connection_refused" };
   const body = JSON.stringify(payload);
   const timestamp = String(Math.floor(Date.now() / 1000));
   try {
+    const signatures = [await sign(key, messageId, timestamp, body)];
+    if (sub.rotation && sub.rotation.until > Date.now()) {
+      const previous = validSecret(sub.rotation.secret);
+      if (previous) signatures.push(await sign(previous, messageId, timestamp, body));
+    }
     const response = await fetch(sub.url, {
       method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000), body,
       headers: { "Content-Type": "application/json", "webhook-id": messageId, "webhook-timestamp": timestamp,
-        "webhook-signature": await sign(key, messageId, timestamp, body), "X-MCP-Subscription-Id": sub.id },
+        "webhook-signature": signatures.join(" "), "X-MCP-Subscription-Id": sub.id },
     });
     if (response.status < 200 || response.status >= 300) {
+      void response.body?.cancel().catch(() => undefined);
       return { ok: false, reason: response.status === 429 ? "http_429" : response.status >= 500 ? "http_5xx" : "http_4xx" };
     }
     // Only the verification echo is read, so read at most a few KB; the timeout above also covers this read.
-    return { ok: true, body: await readCapped(response, 4096) };
+    if (verify) return { ok: true, body: await readCapped(response, 4096) };
+    void response.body?.cancel().catch(() => undefined);
+    return { ok: true, body: "" };
   } catch (err) {
     return { ok: false, reason: err instanceof Error && err.name === "TimeoutError" ? "timeout" : "connection_refused" };
   }
@@ -243,9 +232,10 @@ async function readCapped(response: Response, max: number): Promise<string> {
 }
 
 interface Subscription {
+  rotation?: SigningRotation;
   id: string; principal: string; profile: string; eventName?: EventName; args: EventArgs; url: string; secret: string;
   hash: string; intervalMs: number; nextRun: number; expires: number;
-  lastDeliveryAt?: string; lastError?: DeliveryError | null; failedSince?: string;
+  lastDeliveryAt?: string; lastError?: DeliveryError | "inactive" | "unconfirmed" | null; failedSince?: string;
 }
 /** A subscription as the admin dashboard lists it: without the signing secret, and only the origin of the callback. */
 export interface SubscriptionInfo {
@@ -275,7 +265,7 @@ function info(sub: Subscription): SubscriptionInfo {
     ...(sub.failedSince ? { failedSince: sub.failedSince } : {}),
   };
   if (event === DISPATCH_EVENT_NAME) {
-    return { ...common, event, recipient: (sub.args as DispatchArgs).recipient };
+    return { ...common, event, recipient: sub.id };
   }
   return {
     ...common, server: (sub.args as WatchArgs).server, tool: (sub.args as WatchArgs).tool, arguments: (sub.args as WatchArgs).arguments,
@@ -290,10 +280,6 @@ interface HubStorage {
   setAlarm(time: number): Promise<void>;
 }
 
-function subscriptionEvent(sub: Subscription): EventName {
-  return sub.eventName ?? EVENT_NAME;
-}
-
 function retryable(error: DeliveryError): boolean {
   return error === "connection_refused" || error === "timeout" || error === "http_429" || error === "http_5xx";
 }
@@ -305,9 +291,11 @@ interface DispatchInput extends DispatchRequest {
 interface DispatchRecord {
   eventId: string;
   expires: number;
+  issueId: string;
+  timestamp: string;
   status: "pending" | "delivered" | "failed";
   attempts: number;
-  error?: DeliveryError;
+  error?: DeliveryError | "inactive" | "unconfirmed";
 }
 
 async function wait(milliseconds: number): Promise<void> {
@@ -374,17 +362,13 @@ export class EventHub {
     if (!existing && [...all.values()].filter((s) => s.principal === input.principal && s.expires > now).length >= MAX_SUBSCRIPTIONS) {
       return { error: { code: INVALID_PARAMS, message: `At most ${MAX_SUBSCRIPTIONS} webhook subscriptions per grant` } };
     }
-    if (event === DISPATCH_EVENT_NAME && [...all.values()].some((s) => subscriptionEvent(s) === DISPATCH_EVENT_NAME && s.id !== input.id && s.expires > now &&
-      (s.args as DispatchArgs).recipient === (input.args as DispatchArgs).recipient)) {
-      return { error: { code: INVALID_PARAMS, message: "Dispatch recipient already has an active subscription" } };
-    }
     // Endpoint verification is cached per (principal, url, secret) so varying arguments cannot multiply challenges,
     // while a new secret is checked against the receiver before deliveries are signed with it.
     const verifiedKey = `verified:${await digest(`${input.principal}\n${input.url}\n${input.secret}`)}`;
     const verified = await this.storage.get<{ expires: number }>(verifiedKey);
     if (!verified || verified.expires <= Date.now()) {
       const challenge = crypto.randomUUID();
-      const result = await post(input, `msg_verification_${crypto.randomUUID().replace(/-/g, "")}`, { type: "verification", challenge });
+      const result = await post(input, `msg_verification_${crypto.randomUUID().replace(/-/g, "")}`, { type: "verification", challenge }, true);
       let echoed = "";
       if (result.ok) { try { echoed = String((JSON.parse(result.body) as { challenge?: unknown }).challenge ?? ""); } catch { /* not JSON */ } }
       if (!result.ok || await digest(echoed) !== await digest(challenge)) {
@@ -396,13 +380,13 @@ export class EventHub {
     const expires = Date.now() + Math.min(Math.max(input.ttlMs ?? TTL_MS, 10 * 60_000), TTL_MS);
     const sub: Subscription = {
       id: input.id, principal: input.principal, profile: input.profile, eventName: event, args: input.args, url: input.url, secret: input.secret,
-      hash: existing?.hash ?? input.hash, intervalMs, nextRun: existing?.nextRun ?? (event === EVENT_NAME ? Date.now() + intervalMs : expires), expires,
-      lastDeliveryAt: existing?.lastDeliveryAt, lastError: null,
+      hash: existing?.hash ?? input.hash, intervalMs, nextRun: event === EVENT_NAME ? existing?.nextRun ?? Date.now() + intervalMs : expires, expires,
+      ...(event === DISPATCH_EVENT_NAME && existing ? { rotation: existing.secret !== input.secret
+        ? { secret: existing.secret, until: Date.now() + 60_000 } : existing.rotation && existing.rotation.until > now ? existing.rotation : undefined } : {}),
+      lastDeliveryAt: existing?.lastDeliveryAt, lastError: existing?.lastError ?? null, failedSince: existing?.failedSince,
     };
     await this.storage.put(key, sub);
-    const alarm = await this.storage.getAlarm();
-    const due = Math.min(sub.nextRun, sub.expires);
-    if (alarm === null || alarm > due) await this.storage.setAlarm(due);
+    await this.schedule(Math.min(sub.nextRun, sub.expires));
     return { result: {
       id: sub.id, refreshBefore: new Date(expires).toISOString(), cursor: null, truncated: false,
       ...(existing ? { deliveryStatus: { active: true, lastDeliveryAt: existing.lastDeliveryAt ?? null, lastError: existing.lastError ?? null,
@@ -410,54 +394,65 @@ export class EventHub {
     } };
   }
 
+  private async pairActive(profile: string): Promise<boolean> {
+    const authority = oauthStub(this.env);
+    if (!authority) throw new Error("OAuth state unavailable");
+    const response = await authority.fetch(`${ISSUER}/internal/dispatch-access`, {
+      method: "POST", body: JSON.stringify({ profile, sender: this.env.DISPATCH_SENDER_GRANT, receiver: this.env.DISPATCH_RECEIVER_GRANT }),
+    });
+    if (response.status === 403) return false;
+    if (response.status !== 204) throw new Error("OAuth state unavailable");
+    return true;
+  }
+
   private async dispatchNow(input: DispatchInput): Promise<Record<string, unknown>> {
     const now = Date.now();
-    const subscriptions = await this.storage.list<Subscription>({ prefix: "sub:" });
-    const sub = [...subscriptions.values()].find((candidate) => candidate.expires > now && subscriptionEvent(candidate) === DISPATCH_EVENT_NAME &&
-      (candidate.args as DispatchArgs).recipient === input.recipient);
-    if (!sub) return { error: { code: INVALID_PARAMS, message: "Unknown or expired dispatch recipient" } };
-    // Profiles are the gateway's authorization boundary. A sender cannot cross the machines/main split or
-    // use a work connector to reach a personal recipient. The owner must explicitly authorize both grants
-    // with the same profile.
-    if (input.profile !== sub.profile) {
-      return { error: { code: INVALID_PARAMS, message: "Dispatch sender and recipient profiles do not match" } };
+    const denied = { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
+    if (dispatchRole(this.env, { id: input.sender, profile: input.profile }) !== "sender") return denied;
+    const key = `sub:${input.recipient}`;
+    const active = (sub: Subscription | undefined): sub is Subscription => !!sub &&
+      sub.eventName === DISPATCH_EVENT_NAME && sub.principal === this.env.DISPATCH_RECEIVER_GRANT &&
+      sub.profile === input.profile && sub.expires > Date.now();
+    if (!await this.pairActive(input.profile) || !active(await this.storage.get<Subscription>(key))) return denied;
+    const dedupeKey = `dispatch:${await digest(canonical([input.sender, input.recipient, input.event_id]))}`;
+    const stored = await this.storage.get<DispatchRecord>(dedupeKey);
+    const previous = stored && stored.expires > now ? stored : undefined;
+    if (previous && previous.issueId !== input.issue_id) return { error: { code: INVALID_PARAMS, message: "Event ID already used for a different issue" } };
+    const record: DispatchRecord = previous ?? { eventId: input.event_id, issueId: input.issue_id, timestamp: new Date(now).toISOString(),
+      expires: now + TTL_MS, status: "pending", attempts: 0 };
+    const receipt = () => ({ result: { eventId: record.eventId, delivered: record.status === "delivered", duplicate: !!previous,
+      attempts: record.attempts, ...(record.error ? { error: record.error } : {}) } });
+    if (record.status !== "pending") return receipt();
+    const event = { eventId: record.eventId, name: DISPATCH_EVENT_NAME, timestamp: record.timestamp, data: { issue_id: record.issueId }, cursor: null };
+    record.error = "unconfirmed";
+    while (record.attempts < DISPATCH_RETRY_DELAYS_MS.length) {
+      await wait(DISPATCH_RETRY_DELAYS_MS[record.attempts]);
+      if (!await this.pairActive(input.profile)) { record.error = "inactive"; break; }
+      const target = await this.storage.get<Subscription>(key);
+      if (!active(target)) { record.error = "inactive"; break; }
+      // Reserve this attempt before network I/O. A caller retry after interruption uses the remaining budget.
+      record.attempts++;
+      await this.storage.put(dedupeKey, record);
+      const sent = await post(target, record.eventId, event);
+      if (sent.ok) { record.status = "delivered"; delete record.error; break; }
+      record.error = sent.reason;
+      if (!retryable(sent.reason)) break;
     }
-    const dedupeKey = `dispatch:${await digest(`${input.recipient}\n${input.eventId}`)}`;
-    const previous = await this.storage.get<DispatchRecord>(dedupeKey);
-    if (previous && previous.expires > now) {
-      return { result: { eventId: previous.eventId, delivered: previous.status === "delivered", duplicate: true, attempts: previous.attempts,
-        ...(previous.error ? { error: previous.error } : {}) } };
+    if (record.status === "pending") record.status = "failed";
+    await this.storage.put(dedupeKey, record);
+    await this.schedule(record.expires);
+    const current = await this.storage.get<Subscription>(key);
+    if (active(current)) {
+      const patch = record.status === "delivered" ? { lastDeliveryAt: new Date().toISOString(), lastError: null, failedSince: undefined }
+        : { lastError: record.error, failedSince: current.failedSince ?? new Date().toISOString() };
+      await this.storage.put(key, { ...current, ...patch });
     }
-    const pending: DispatchRecord = { eventId: input.eventId, expires: now + DISPATCH_RECORD_MS, status: "pending", attempts: 0 };
-    await this.storage.put(dedupeKey, pending);
-    const event = {
-      eventId: input.eventId,
-      name: DISPATCH_EVENT_NAME,
-      timestamp: new Date().toISOString(),
-      data: { issue_id: input.issueId, event_id: input.eventId, ...(Object.keys(input.metadata).length ? { metadata: input.metadata } : {}) },
-      cursor: null,
-    };
-    let delivery: { ok: true; body: string } | { ok: false; reason: DeliveryError } = { ok: false, reason: "connection_refused" };
-    let attempts = 0;
-    for (let index = 0; index < DISPATCH_MAX_ATTEMPTS; index++) {
-      await wait(DISPATCH_RETRY_DELAYS_MS[index]);
-      attempts++;
-      delivery = await post(sub, input.eventId, event);
-      if (delivery.ok || !retryable(delivery.reason)) break;
-    }
-    const result: DispatchRecord = delivery.ok
-      ? { ...pending, status: "delivered", attempts }
-      : { ...pending, status: "failed", attempts, error: delivery.reason };
-    await this.storage.put(dedupeKey, result);
-    const current = await this.storage.get<Subscription>(`sub:${sub.id}`);
-    if (current) {
-      await this.storage.put(`sub:${sub.id}`, {
-        ...current,
-        ...(delivery.ok ? { lastDeliveryAt: new Date().toISOString(), lastError: null, failedSince: undefined }
-          : { lastError: delivery.reason, failedSince: current.failedSince ?? new Date().toISOString() }),
-      });
-    }
-    return { result: { eventId: input.eventId, delivered: delivery.ok, duplicate: false, attempts, ...(delivery.ok ? {} : { error: delivery.reason }) } };
+    return receipt();
+  }
+
+  private async schedule(time: number): Promise<void> {
+    const alarm = await this.storage.getAlarm();
+    if (alarm === null || alarm > time) await this.storage.setAlarm(time);
   }
 
   // debt: ceiling: the alarm trusts the stored profile and does not recheck the grant. The admin dashboard
@@ -476,7 +471,7 @@ export class EventHub {
     }
     for (const [key, sub] of await this.storage.list<Subscription>({ prefix: "sub:" })) {
       if (sub.expires <= Date.now()) { await this.storage.delete(key); continue; }
-      if (subscriptionEvent(sub) !== EVENT_NAME) continue;
+      if (sub.eventName === DISPATCH_EVENT_NAME) continue;
       if (sub.nextRun > Date.now()) continue;
       const patch: Partial<Subscription> = {};
       try {
@@ -497,7 +492,8 @@ export class EventHub {
     }
     let next = Infinity;
     for (const sub of (await this.storage.list<Subscription>({ prefix: "sub:" })).values()) next = Math.min(next, sub.nextRun, sub.expires);
-    if (next !== Infinity) await this.storage.setAlarm(Math.max(next, Date.now() + 30_000));
+    for (const entry of (await this.storage.list<DispatchRecord>({ prefix: "dispatch:" })).values()) next = Math.min(next, entry.expires);
+    if (next !== Infinity) await this.schedule(Math.max(next, Date.now() + 30_000));
   }
 }
 
@@ -508,25 +504,25 @@ async function hub(env: HubEnv, path: string, body: unknown): Promise<Record<str
   const ns = env.EVENT_HUB;
   if (!ns) throw new ProtocolError(-32603, "Event storage unavailable");
   const response = await ns.get(ns.idFromName("events")).fetch(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) });
+  if (!response.ok) throw new ProtocolError(-32603, "Event storage unavailable");
   return await response.json() as Record<string, unknown>;
 }
 
 // ---- MCP methods ------------------------------------------------------------------------------
 
 export async function requestDispatch(env: UpstreamEnv, principal: Principal, input: DispatchRequest): Promise<Record<string, unknown>> {
-  const parsed = dispatchRequestSchema.safeParse(input);
-  if (!parsed.success) invalid("Invalid dispatch request");
-  const answer = await hub(env as HubEnv, "/dispatch", { ...parsed.data, sender: principal.id, profile: principal.profile });
+  const answer = await hub(env as HubEnv, "/dispatch", { ...input, sender: principal.id, profile: principal.profile });
   if (answer.error) {
     const error = answer.error as { code: number; message: string; data?: unknown };
     throw new ProtocolError(error.code, error.message, error.data);
   }
+  if (!answer.result || typeof answer.result !== "object") throw new Error("EventHub returned no dispatch receipt");
   return answer.result as Record<string, unknown>;
 }
 
 export function registerEvents(server: McpServer, env: UpstreamEnv, principal: Principal): void {
   const watchable = visible(principal.profile).some((backend) => backend.watchable !== false && configured(env, backend));
-  const dispatchable = principal.profile !== "machines" && !!(env as HubEnv).EVENT_HUB;
+  const dispatchable = dispatchRole(env, principal) === "receiver";
   if (!watchable && !dispatchable) return;
   // "events" is the draft capability key ChatGPT reads; the extensions entry is the final SEP-3415 form.
   server.server.registerCapabilities({ extensions: { [EVENTS_EXTENSION]: {} }, events: {} } as Parameters<typeof server.server.registerCapabilities>[0]);
@@ -534,6 +530,11 @@ export function registerEvents(server: McpServer, env: UpstreamEnv, principal: P
   server.server.setRequestHandler("events/list", { params: z.object({ cursor: z.string().optional() }).passthrough().optional() }, async () => (
     { events: [ ...(watchable ? [eventDefinition()] : []), ...(dispatchable ? [dispatchEventDefinition()] : []) ] }
   ));
+
+  const parseSubscription = (name: string, raw: unknown) => {
+    if (name === DISPATCH_EVENT_NAME && dispatchable) return { event: DISPATCH_EVENT_NAME, args: parseDispatchArgs(name, raw) } as const;
+    return { event: EVENT_NAME, args: parseArgs(name, raw) } as const;
+  };
 
   const pollParams = z.object({ name: z.string(), arguments: z.unknown().optional(), cursor: z.string().nullable().optional() }).passthrough();
   server.server.setRequestHandler("events/poll", { params: pollParams }, async (params) => {
@@ -553,11 +554,10 @@ export function registerEvents(server: McpServer, env: UpstreamEnv, principal: P
     `sub_${(await digest(`${principal.id}\n${url}\n${event}\n${canonical(args)}`)).slice(0, 24)}`;
 
   server.server.setRequestHandler("events/subscribe", { params: subscribeParams }, async (params) => {
-    const event = params.name === EVENT_NAME ? EVENT_NAME : params.name === DISPATCH_EVENT_NAME ? DISPATCH_EVENT_NAME : invalid(`Unknown event "${params.name}"`);
-    const args = event === EVENT_NAME ? parseArgs(event, params.arguments) : parseDispatchArgs(event, params.arguments);
+    const { event, args } = parseSubscription(params.name, params.arguments);
     if (!validCallback(params.delivery.url)) invalid("delivery.url must be a public https URL without credentials or a fragment");
     if (!params.delivery.secret || !validSecret(params.delivery.secret)) invalid("delivery.secret must be whsec_ followed by base64 of 24 to 64 bytes");
-    const snap = event === EVENT_NAME ? await snapshot(env, principal.profile, args as WatchArgs) : { hash: "" };
+    const snap = event === EVENT_NAME ? await snapshot(env, principal.profile, args) : { hash: "" };
     const input: SubscribeInput = { id: await subscriptionId(event, args, params.delivery.url), principal: principal.id, profile: principal.profile,
       eventName: event, args, url: params.delivery.url, secret: params.delivery.secret, hash: snap.hash, ttlMs: params.ttlMs };
     const answer = await hub(env as HubEnv, "/subscribe", input);
@@ -570,8 +570,7 @@ export function registerEvents(server: McpServer, env: UpstreamEnv, principal: P
 
   const unsubscribeParams = z.object({ name: z.string(), arguments: z.unknown().optional(), delivery: z.object({ url: z.string() }).passthrough() }).passthrough();
   server.server.setRequestHandler("events/unsubscribe", { params: unsubscribeParams }, async (params) => {
-    const event = params.name === EVENT_NAME ? EVENT_NAME : params.name === DISPATCH_EVENT_NAME ? DISPATCH_EVENT_NAME : invalid(`Unknown event "${params.name}"`);
-    const args = event === EVENT_NAME ? parseArgs(event, params.arguments) : parseDispatchArgs(event, params.arguments);
+    const { event, args } = parseSubscription(params.name, params.arguments);
     await hub(env as HubEnv, "/unsubscribe", { id: await subscriptionId(event, args, params.delivery.url) });
     return {};
   });

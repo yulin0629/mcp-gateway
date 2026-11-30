@@ -4,7 +4,7 @@ import { SkillsExtension, skillEntry } from "@modelcontextprotocol/server/ext/sk
 import { z } from "zod";
 import { visible } from "./backends.ts";
 import type { Backend } from "./backends.ts";
-import { dispatchToolSchema, requestDispatch, registerEvents } from "./events.ts";
+import { dispatchRole, dispatchToolSchema, requestDispatch, registerEvents } from "./events.ts";
 import type { Principal } from "./oauth.ts";
 import { UpstreamError, callTool, configured, listTools } from "./upstream.ts";
 import type { UpstreamEnv, UpstreamTool } from "./upstream.ts";
@@ -89,14 +89,14 @@ const writeConfig = {
   inputSchema: callSchema,
 };
 const dispatchConfig = {
-  annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   _meta: { securitySchemes: SECURITY },
   description: "Request one explicitly authorized Linear work item for one configured recipient. Call only after the user explicitly authorized this dispatch. The recipient handle is an opaque setup value, and event_id is the idempotency key. The Dot reads the full issue from Linear.",
   inputSchema: dispatchToolSchema,
 };
 
 export async function createServer(env: UpstreamEnv, principal: Principal): Promise<McpServer> {
-  const canDispatch = principal.profile !== "machines" && !!env.EVENT_HUB;
+  const canDispatch = dispatchRole(env, principal) === "sender";
   const server = new McpServer({ name: "mcp-gateway", version: "0.1.0" }, {
     instructions: `This gateway fronts several MCP servers. Call search_tools to see the catalog and argument schemas, then call_tool (read-only) or call_write_tool (writes). Each server also has a skill with usage notes.${canDispatch ? " request_dispatch is a destructive, explicitly authorized handoff to one configured recipient." : ""}`,
   });
@@ -164,10 +164,10 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
   server.registerTool("call_tool", callConfig, forward(false));
   server.registerTool("call_write_tool", writeConfig, forward(true));
   if (canDispatch) {
-    server.registerTool("request_dispatch", dispatchConfig, async ({ recipient, issue_id, event_id, metadata }) => {
+    server.registerTool("request_dispatch", dispatchConfig, async ({ recipient, issue_id, event_id }) => {
       try {
-        const result = await requestDispatch(env, principal, { recipient, issueId: issue_id, eventId: event_id, metadata: metadata ?? {} });
-        return text(JSON.stringify(result));
+        const result = await requestDispatch(env, principal, { recipient, issue_id, event_id });
+        return text(JSON.stringify(result), result.delivered !== true);
       } catch (err) {
         if (err instanceof Error) return text(err.message, true);
         throw err;

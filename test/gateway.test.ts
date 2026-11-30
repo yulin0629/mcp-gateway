@@ -91,12 +91,12 @@ test("modern era: discover, fixed tool list, search and call", async (t) => {
 test("request_dispatch is a destructive, explicitly authorized gateway tool", async (t) => {
   const calls: { path: string; body: any }[] = [];
   const env = {
-    ...ENV,
+    ...ENV, DISPATCH_SENDER_GRANT: "p1", DISPATCH_RECEIVER_GRANT: "another",
     EVENT_HUB: {
       idFromName: () => "events",
       get: () => ({ fetch: async (url: string, init?: RequestInit) => {
         calls.push({ path: new URL(url).pathname, body: JSON.parse(String(init?.body)) });
-        return Response.json({ result: { eventId: "dispatch-1", delivered: true, duplicate: false, attempts: 1 } });
+        return Response.json({ result: { eventId: "15378e50-e189-4648-ad3a-fcf44f1de01e", delivered: true, duplicate: false, attempts: 1 } });
       } }),
     },
   };
@@ -105,14 +105,14 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
   assert.deepEqual(listed.result.tools.map((tool: any) => tool.name), ["search_tools", "call_tool", "call_write_tool", "request_dispatch"]);
   assert.equal(listed.result.tools.at(-1).annotations.destructiveHint, true);
   const sent = await call("tools/call", { name: "request_dispatch", arguments: {
-    recipient: "dot-recipient-opaque-4", issue_id: "YIC-458", event_id: "dispatch-1", metadata: { source: "test" }, authorized: true,
+    recipient: "sub_111111111111111111111111", issue_id: "7456604e-58ae-4695-accc-e8444095f9ad", event_id: "15378e50-e189-4648-ad3a-fcf44f1de01e", authorized: true,
   } });
-  assert.equal(sent.result.content[0].text, JSON.stringify({ eventId: "dispatch-1", delivered: true, duplicate: false, attempts: 1 }));
+  assert.equal(sent.result.content[0].text, JSON.stringify({ eventId: "15378e50-e189-4648-ad3a-fcf44f1de01e", delivered: true, duplicate: false, attempts: 1 }));
   assert.deepEqual(calls, [{ path: "/dispatch", body: {
-    recipient: "dot-recipient-opaque-4", issueId: "YIC-458", eventId: "dispatch-1", metadata: { source: "test" }, sender: "p1", profile: "personal",
+    recipient: "sub_111111111111111111111111", issue_id: "7456604e-58ae-4695-accc-e8444095f9ad", event_id: "15378e50-e189-4648-ad3a-fcf44f1de01e", sender: "p1", profile: "personal",
   } }]);
   const refused = await call("tools/call", { name: "request_dispatch", arguments: {
-    recipient: "dot-recipient-opaque-4", issue_id: "YIC-458", event_id: "dispatch-2", authorized: false,
+    recipient: "sub_111111111111111111111111", issue_id: "7456604e-58ae-4695-accc-e8444095f9ad", event_id: "2c2c2cad-2da4-4877-8ec1-27184a5832e4", authorized: false,
   } });
   assert.equal(refused.result.isError, true);
 });
@@ -226,6 +226,9 @@ test("skills: one skill per reachable backend, read on demand", async (t) => {
 });
 
 test("a call that times out while the backend is still sending says the call may still be running", async (t) => {
+  // A real connection keeps Node alive while AbortSignal.timeout's unref'ed timer is pending.
+  const socketLifetime = setTimeout(() => {}, 500);
+  t.after(() => clearTimeout(socketLifetime));
   t.mock.method(globalThis, "fetch", async (input: Request) => {
     // Headers arrive at once, the body never ends: the gateway gives up during the body read.
     const body = new ReadableStream({ start(controller) {

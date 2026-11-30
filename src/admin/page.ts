@@ -3,6 +3,7 @@
 // tool name is unique on the page. A row is not a form: its link reopens the page with that row selected
 // (?grant=<id>), and the section's forms then start from the row's values and act on that row only.
 import { escapeHtml as e } from "./html.ts";
+import { DISPATCH_EVENT_NAME } from "../events.ts";
 import { OPS } from "./ops.ts";
 import type { AdminOp, Failure, Field, GrantView, IdKind, PendingFlowView, Section, ServerView, SubscriptionView } from "./ops.ts";
 import { TOOL_STYLE, paramAttribute, toolAttributes } from "./webmcp.ts";
@@ -33,7 +34,7 @@ const SECTIONS: { id: Section; title: string; kind: IdKind; caption: string; led
     columns: ["配對碼", "應用程式", "回呼來源", "資源", "開始", "到期", "狀態", "選取"] },
   { id: "subscriptions", title: "事件訂閱", kind: "subscription", caption: "Webhook 事件訂閱", empty: "目前沒有事件訂閱。",
     lede: "在這個頁面撤銷連接器或變更它的工具組時，它的訂閱會立即刪除。連接器因其他原因失效（例如到期）時，訂閱會留到自己到期為止，最長 24 小時。",
-    columns: ["監看的工具", "連接器", "送達", "間隔", "下次檢查", "到期", "最後送達", "錯誤", "選取"] },
+    columns: ["訂閱目標", "連接器", "送達", "間隔", "下次檢查", "到期", "最後送達", "錯誤", "選取"] },
 ];
 
 const FAILURES: Record<Failure["error"], string> = {
@@ -54,6 +55,8 @@ const pairing = (code: string) => code ? `${code.slice(0, 3)} ${code.slice(3)}` 
 const short = (id: string) => id.slice(0, 6);
 const code = (text: string) => `<code>${e(text)}</code>`;
 
+const subscriptionLabel = (s: SubscriptionView) => s.event === DISPATCH_EVENT_NAME ? `${s.event} · ${s.id}` : `${s.server}.${s.tool}`;
+
 // The rows a form may act on, with the text that names each in a list of choices.
 function choices(view: DashboardView, kind: IdKind): { id: string; label: string; row: Record<string, unknown> }[] {
   const entry = (id: string, label: string, row: object) => ({ id, label, row: row as Record<string, unknown> });
@@ -62,7 +65,7 @@ function choices(view: DashboardView, kind: IdKind): { id: string; label: string
     case "grant": return view.connectors.filter((g) => !g.revoked)
       .map((g) => entry(g.id, [g.label ?? g.clientName, g.tag, g.profile, short(g.id)].filter(Boolean).join(" · "), g));
     case "flow": return view.pending.map((f) => entry(f.id, `${pairing(f.pairingCode)} · ${f.clientName}（${f.redirectOrigin}）`, f));
-    case "subscription": return view.subscriptions.map((s) => entry(s.id, `${s.event === "dispatch.requested" ? `${s.event} · ${s.recipient}` : `${s.server}.${s.tool}`} → ${s.callbackOrigin} · ${short(s.id)}`, s));
+    case "subscription": return view.subscriptions.map((s) => entry(s.id, `${subscriptionLabel(s)} → ${s.callbackOrigin} · ${short(s.id)}`, s));
   }
 }
 
@@ -167,12 +170,12 @@ function flowRow(f: PendingFlowView, now: number): string[] {
 }
 function subscriptionRow(s: SubscriptionView, view: DashboardView): string[] {
   const grant = view.connectors.find((g) => g.id === s.grant);
-  const label = s.event === "dispatch.requested" ? `${s.event} · ${s.recipient ?? ""}` : `${s.server}.${s.tool}`;
-  const args = JSON.stringify(s.event === "dispatch.requested" ? { recipient: s.recipient } : s.arguments);
+  const dispatch = s.event === DISPATCH_EVENT_NAME;
+  const args = dispatch ? "" : JSON.stringify(s.arguments ?? {});
   return [
-    `${code(label)} <small>${e(args.length > 120 ? `${args.slice(0, 120)}…` : args)}</small> ${code(short(s.id))}`,
-    `${e(grant ? grant.label ?? grant.clientName : "已不存在")} ${code(short(s.grant))}`, code(s.callbackOrigin), s.event === "dispatch.requested" ? "即時" : `${s.intervalMinutes} 分鐘`,
-    when(s.nextRunAt, view.now), when(s.expiresAt, view.now), s.lastDeliveryAt ? when(Date.parse(s.lastDeliveryAt), view.now) : "尚未送達",
+    `${code(subscriptionLabel(s))} <small>${e(args.length > 120 ? `${args.slice(0, 120)}…` : args)}</small> ${code(short(s.id))}`,
+    `${e(grant ? grant.label ?? grant.clientName : "已不存在")} ${code(short(s.grant))}`, code(s.callbackOrigin), dispatch ? "即時" : `${s.intervalMinutes} 分鐘`,
+    dispatch ? "不適用" : when(s.nextRunAt, view.now), when(s.expiresAt, view.now), s.lastDeliveryAt ? when(Date.parse(s.lastDeliveryAt), view.now) : "尚未送達",
     s.lastError ? `<span lang="en">${e(s.lastError)}</span>${s.failedSince ? `（${when(Date.parse(s.failedSince), view.now)}起）` : ""}` : "無",
   ];
 }
@@ -199,7 +202,7 @@ export function renderDashboard(view: DashboardView): string {
     servers: view.servers.map((s) => ({ id: s.id, name: `${s.title}（${s.id}）`, cells: serverRow(s) })),
     connectors: view.connectors.map((g) => ({ id: g.id, name: `${g.label ?? g.clientName}（${short(g.id)}）`, cells: grantRow(g, view.now) })),
     pending: view.pending.map((f) => ({ id: f.id, name: `${pairing(f.pairingCode)} ${f.clientName}`, cells: flowRow(f, view.now) })),
-    subscriptions: view.subscriptions.map((s) => ({ id: s.id, name: `${s.event === "dispatch.requested" ? s.event : `${s.server}.${s.tool}`}（${short(s.id)}）`, cells: subscriptionRow(s, view) })),
+    subscriptions: view.subscriptions.map((s) => ({ id: s.id, name: `${subscriptionLabel(s)}（${short(s.id)}）`, cells: subscriptionRow(s, view) })),
   };
   const notice = !view.notice ? ""
     : view.notice.failure

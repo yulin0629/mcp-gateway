@@ -8,30 +8,39 @@ for shell on the owner's machines (see below).
 
 ## What a client sees
 
-- **Fixed tools.** `search_tools` (catalog and argument schemas), `call_tool` (read-only tools), and
-  `call_write_tool` (tools that change something) are always present. When the EventHub binding is available
-  to a non-machine grant, `request_dispatch` is also present for explicit Linear handoffs. The backend tool
-  list never changes, so clients that freeze it at connect time still reach every backend.
-- **Skills** (`io.modelcontextprotocol/skills`). One skill per backend, generated from its live tool list
-  plus the notes in `src/backends.ts`. Clients load a skill only when they need that backend.
-- **Events** (`io.modelcontextprotocol/events`). `tool_result.changed` watches a read-only backend tool with
-  fixed arguments and fires when its result changes. Delivery by poll (stateless, the cursor is the result hash)
-  or webhook (signed with Standard Webhooks, checked on a Durable Object alarm). `dispatch.requested` is a
-  webhook-only event for one explicitly authorized Linear handoff. The sender calls the destructive
-  `request_dispatch` tool with an opaque recipient handle, a Linear issue id, and a stable `event_id`. The event
-  carries only that issue id, event id, and small non-sensitive metadata. EventHub permits one active dispatch
-  recipient, enforces profile isolation, deduplicates event ids for 24 hours, and retries transient delivery
-  failures three times with bounded backoff. Configure the Dot's subscription with a random opaque recipient
-  handle, then provide that handle to the explicitly authorized sender through its normal connector setup.
-  Revoking a grant or changing its profile deletes its subscriptions.
-  The whole result is compared, so a tool whose output carries live counters (Reddit scores) fires on
-  almost every check. Revoking a grant from the admin dashboard, or changing its profile there, deletes its
-  webhook subscriptions at once (one that is being created at that moment can survive: it shows in the dashboard's
-  subscription list, where it can be deleted). A grant that ends another way (refresh token replay, a new `OAUTH_GENERATION`,
-  `/oauth/revoke`, expiry) leaves them running until they expire (at most 24 hours).
+- **Tools.** Every connector sees `search_tools`, `call_tool` and `call_write_tool`. They expose new backends
+  without a client rescan. Only the paired sending grant also sees `request_dispatch`.
+- **Skills** (`io.modelcontextprotocol/skills`). Each backend's skill describes its live tools and usage notes.
+- **Events** (`io.modelcontextprotocol/events`). `tool_result.changed` watches the entire result of a read-only
+  backend tool. Clients can poll with the result hash as a cursor or receive signed webhooks when the alarm finds
+  a change. Live counters can trigger a change on almost every check. The receiving grant in a dispatch pair
+  can also subscribe to the webhook-only `dispatch.requested` event.
+
 - **A failing backend is skipped.** Its tool list is retried once a minute (6 s limit); the other
   backends keep working and `search_tools` reports it as unavailable.
 - **Both protocol eras.** MCP 2026-07-28 requests and the 2025-era `initialize` handshake on the same URL.
+
+## Dispatch a Linear issue
+
+Dispatch is disabled by default. After owner approval, set the Worker variables `DISPATCH_SENDER_GRANT`
+and `DISPATCH_RECEIVER_GRANT` to the respective connector IDs from the admin dashboard. Use two distinct
+active grants on `/mcp` with the same profile. The receiver can subscribe and the sender can publish.
+If the chat and Dot share a grant, this route stays disabled.
+
+Rescan the plugin and have the intended Dot subscribe to `dispatch.requested` with empty arguments.
+Save the subscription ID from that setup as the sender's destination. Keep client confirmation enabled for
+the write tool. For an explicitly approved handoff, pass that destination as `recipient`, the Linear issue
+UUID as `issue_id`, a fresh UUID as `event_id`, and `authorized: true`. Reuse the UUID on retry.
+The signed event carries the issue UUID. The Dot reads the issue through its own Linear grant.
+
+EventHub pushes immediately, checks both grants before each attempt, and retries transient failures up to
+three total attempts. A duplicate request returns its recorded result for 24 hours. If the receiver accepts
+a request but its acknowledgement is lost, another copy can arrive with the same event ID. Before applying
+a side effect the receiver must recognize that ID, for example from a receipt on the same Linear issue.
+A successful tool result means the callback acknowledged delivery. Check the Dot session separately.
+
+To disable dispatch, remove either pairing variable. Before restoring a Worker version that predates dispatch,
+delete its dispatch subscriptions from the admin dashboard. Existing tool watches use their original IDs.
 
 ## Backends and profiles
 
