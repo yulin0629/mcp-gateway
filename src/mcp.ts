@@ -1,10 +1,11 @@
-import { McpServer } from "@modelcontextprotocol/server";
+import { acceptedContent, inputRequired, McpServer } from "@modelcontextprotocol/server";
 import type { Tool } from "@modelcontextprotocol/server";
 import { SkillsExtension, skillEntry } from "@modelcontextprotocol/server/ext/skills";
 import { z } from "zod";
 import { visible } from "./backends.ts";
 import type { Backend } from "./backends.ts";
 import { dispatchRole, dispatchToolSchema, requestDispatch, registerEvents } from "./events.ts";
+import { digest } from "./oauth.ts";
 import type { Principal } from "./oauth.ts";
 import { UpstreamError, callTool, configured, listTools } from "./upstream.ts";
 import type { UpstreamEnv, UpstreamTool } from "./upstream.ts";
@@ -164,9 +165,24 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
   server.registerTool("call_tool", callConfig, forward(false));
   server.registerTool("call_write_tool", writeConfig, forward(true));
   if (canDispatch) {
-    server.registerTool("request_dispatch", dispatchConfig, async ({ recipient, issue_id, event_id }) => {
+    server.registerTool("request_dispatch", dispatchConfig, async ({ recipient, issue_id, event_id }, ctx) => {
+      const handoff = { recipient, issue_id: issue_id.toLowerCase(), event_id: event_id.toLowerCase() };
+      const slot = Math.floor(Date.now() / 300_000);
+      const confirmationKey = (window: number) => digest(JSON.stringify([principal.id, handoff, window]));
+      const approval = await confirmationKey(slot);
+      const responses = ctx.mcpReq.inputResponses;
+      if (!responses) {
+        return inputRequired({ inputRequests: { [approval]: inputRequired.elicit({
+          message: `Send Linear issue ${handoff.issue_id} to subscription ${recipient}? Dispatch ID: ${handoff.event_id}`,
+          requestedSchema: z.object({ approve: z.boolean().describe("Approve this single dispatch") }),
+        }) } });
+      }
+      if (acceptedContent(responses, approval)?.approve !== true &&
+          acceptedContent(responses, await confirmationKey(slot - 1))?.approve !== true) {
+        return text("Dispatch was not confirmed for these arguments within the approval window.", true);
+      }
       try {
-        const result = await requestDispatch(env, principal, { recipient, issue_id: issue_id.toLowerCase(), event_id: event_id.toLowerCase() });
+        const result = await requestDispatch(env, principal, handoff);
         return text(JSON.stringify(result), result.delivered !== true);
       } catch (err) {
         if (err instanceof Error) return text(err.message, true);

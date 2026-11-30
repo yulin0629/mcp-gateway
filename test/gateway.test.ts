@@ -104,18 +104,12 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
   const listed = await call("tools/list");
   assert.deepEqual(listed.result.tools.map((tool: any) => tool.name), ["search_tools", "call_tool", "call_write_tool", "request_dispatch"]);
   assert.equal(listed.result.tools.at(-1).annotations.destructiveHint, true);
-  const sent = await call("tools/call", { name: "request_dispatch", arguments: {
-    recipient: "sub_111111111111111111111111", issue_id: "7456604e-58ae-4695-accc-e8444095f9ad", event_id: "15378e50-e189-4648-ad3a-fcf44f1de01e", authorized: true,
-  } });
-  assert.equal(sent.result.content[0].text, JSON.stringify({ eventId: "15378e50-e189-4648-ad3a-fcf44f1de01e", delivered: true, duplicate: false, attempts: 1 }));
-  assert.deepEqual(calls, [{ path: "/dispatch", body: {
-    recipient: "sub_111111111111111111111111", issue_id: "7456604e-58ae-4695-accc-e8444095f9ad", event_id: "15378e50-e189-4648-ad3a-fcf44f1de01e", sender: "p1", profile: "personal",
-  } }]);
   const refused = await call("tools/call", { name: "request_dispatch", arguments: {
-    recipient: "sub_111111111111111111111111", issue_id: "7456604e-58ae-4695-accc-e8444095f9ad", event_id: "2c2c2cad-2da4-4877-8ec1-27184a5832e4", authorized: false,
+    recipient: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID(), authorized: true,
   } });
   assert.equal(refused.result.isError, true);
-  assert.equal(calls.length, 1, "refusal must never forward a second event");
+  assert.equal(calls.length, 0, "a caller-supplied authorization flag cannot dispatch");
+
 });
 
 test("work and all profiles reach the work backend", async (t) => {

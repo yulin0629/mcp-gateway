@@ -38,9 +38,15 @@ function world(t: any) {
     return state.receiver(body);
   });
   const storage = new Storage();
-  const hub = new EventHub({ storage }, { ...ENV, EVENT_HUB: {}, OAUTH_STATE: { idFromName: () => "oauth", get: () => ({
-    fetch: async (url: string) => new Response(null, { status: url.endsWith("/internal/dispatch-access") ? (state.pairActive ? 204 : 403) : 404 }),
-  }) } });
+  const oauth = { idFromName: () => "oauth", get: () => ({
+    fetch: async (url: string, init?: RequestInit) => {
+      if (!url.endsWith("/internal/dispatch-access")) return new Response(null, { status: 404 });
+      const pair = JSON.parse(String(init?.body));
+      return new Response(null, { status: state.pairActive && pair.sender === "sender" && pair.receiver === "p1" &&
+        pair.profile === "personal" ? 204 : 403 });
+    },
+  }) };
+  const hub = new EventHub({ storage }, { ...ENV, EVENT_HUB: {}, OAUTH_STATE: oauth });
   const post = async (path: string, body: unknown) =>
     (await hub.fetch(new Request(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) }))).json() as Promise<any>;
   const input = (id: string, over: Record<string, unknown> = {}) => ({
@@ -49,7 +55,7 @@ function world(t: any) {
   });
   // Make every stored subscription due now.
   const due = () => { for (const key of storage.subs()) storage.map.get(key).nextRun = 0; };
-  return { state, storage, hub, post, input, due };
+  return { state, storage, hub, oauth, post, input, due };
 }
 
 test("subscribe needs the receiver to echo the challenge, and delivery never follows a redirect", async (t) => {
@@ -211,9 +217,9 @@ test("dispatch delivers immediately to one authorized recipient and deduplicates
 });
 
 test("the MCP event contract lists and subscribes to dispatch.requested without touching a backend", async (t) => {
-  const { state, storage, hub } = world(t);
+  const { state, storage, hub, oauth } = world(t);
   const namespace = { idFromName: () => "events", get: () => ({ fetch: (url: string, init?: RequestInit) => hub.fetch(new Request(url, init)) }) };
-  const handler = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace }, { id: "p1", profile: "personal" }), { legacy: "stateless" });
+  const handler = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace, OAUTH_STATE: oauth }, { id: "p1", profile: "personal" }), { legacy: "stateless" });
   let id = 0;
   const call = async (method: string, params: Record<string, unknown>) => {
     const response = await handler.fetch(new Request("https://gateway.test/mcp", {
@@ -237,26 +243,35 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   const sender = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace }, { id: "sender", profile: "personal" }), { legacy: "stateless" });
   const issue = crypto.randomUUID();
   const event = crypto.randomUUID();
-  const dispatch = async (issue_id = issue, event_id = event) => {
+  const dispatch = async (inputResponses?: Record<string, unknown>, issue_id = issue, event_id = event) => {
     const response = await sender.fetch(new Request("https://gateway.test/mcp", {
-      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "request_dispatch",
-        arguments: { recipient: subscribed.result.id, issue_id, event_id, authorized: true } } }),
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "request_dispatch" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "request_dispatch", inputResponses,
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": { elicitation: { form: {} } } },
+        arguments: { recipient: subscribed.result.id, issue_id, event_id } } }),
     }));
     const raw = await response.text();
     const line = raw.split(/\r?\n/).filter(entry => entry.startsWith("data:")).at(-1);
     return JSON.parse(line ? line.slice(5) : raw).result;
   };
+  const prompt = await dispatch();
+  assert.equal(prompt.resultType, "input_required");
+  const [key, form] = Object.entries(prompt.inputRequests)[0] as [string, any];
+  for (const value of [issue, event, subscribed.result.id]) assert.ok(form.params.message.includes(value));
+  const approval = { [key]: { action: "accept", content: { approve: true } } };
+  assert.equal((await dispatch({ [key]: { action: "decline" } })).isError, true);
+  assert.equal((await dispatch(approval, crypto.randomUUID())).isError, true);
+  assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 0);
   const started = Date.now();
-  assert.equal(JSON.parse((await dispatch()).content[0].text).delivered, true);
+  assert.equal(JSON.parse((await dispatch(approval)).content[0].text).delivered, true);
   const received = Date.now();
-  assert.equal(JSON.parse((await dispatch(issue.toUpperCase(), event.toUpperCase())).content[0].text).duplicate, true);
+  assert.equal(JSON.parse((await dispatch(approval, issue.toUpperCase(), event.toUpperCase())).content[0].text).duplicate, true);
   const deliveries = state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME);
   assert.equal(deliveries.length, 1);
   assert.equal(deliveries[0].body.eventId, event);
   assert.deepEqual(deliveries[0].body.data, { issue_id: issue });
   t.diagnostic(JSON.stringify({ isolatedCallback: true, event, issue, started, received }));
-
 });
 
 test("dispatch retries transient delivery failures at most three times and reports the failure", async (t) => {
@@ -307,4 +322,16 @@ test("revoking OAuth access after one transient failure prevents another POST", 
     issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
   assert.equal(sent.result.error, "inactive");
   assert.equal(state.hooks.filter(hook => hook.body.name === DISPATCH_EVENT_NAME).length, 1);
+});
+
+test("a callback retry deadline defers further attempts of that event", async (t) => {
+  const { state, post, input } = world(t);
+  await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  state.receiver = () => new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+  const req = { sender: "sender", profile: "personal", recipient: "target", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  const result = (await post("/dispatch", req)).result;
+  assert.equal(result.attempts, 1);
+  assert.ok(Date.parse(result.retryAfter) > Date.now());
+  assert.equal((await post("/dispatch", req)).result.attempts, 1);
+  assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 1);
 });
