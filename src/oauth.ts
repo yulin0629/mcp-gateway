@@ -71,6 +71,7 @@ export interface OAuthStorage extends OAuthTransaction {
 }
 // OAUTH_GENERATION is stamped on every grant; a new value revokes every grant at once.
 interface AuthEnv extends AccessEnv {
+  DISPATCH_SENDER_GRANT?: string; DISPATCH_RECEIVER_GRANT?: string;
   OAUTH_GENERATION?: string; OAUTH_STATE?: DurableObjectNamespace;
   /** Where the dashboard reads and deletes event subscriptions. */
   EVENT_HUB?: DurableObjectNamespace;
@@ -255,6 +256,16 @@ export class OAuthState {
       // Families issued before tags were stored fall back to the first registered callback.
       const client = family.tag ?? clientTag((await this.storage.get<Client>(`client:${family.client}`))?.redirects[0]);
       return json({ id: token.family, profile: family.profile, client } satisfies Principal);
+    }
+    if (path === "/internal/dispatch-access" && request.method === "POST") {
+      const pair = await request.json() as { sender: string; receiver: string; profile: string };
+      const { profile } = pair;
+      const { DISPATCH_SENDER_GRANT: sender, DISPATCH_RECEIVER_GRANT: receiver } = this.env;
+      if (!sender || !receiver || sender === receiver || sender !== pair.sender || receiver !== pair.receiver || !profilesFor(RESOURCE).includes(profile)) return new Response(null, { status: 403 });
+      const families = await Promise.all([sender, receiver].map(id => this.storage.get<Family>(`family:${id}`)));
+      const allowed = families.every(family => live(family) && !family.revoked && family.resource === RESOURCE &&
+        family.profile === profile && family.scope === SCOPE && family.generation === generation);
+      return new Response(null, { status: allowed ? 204 : 403 });
     }
     if (path === "/internal/backends" && request.method === "GET") {
       return json([...(await this.storage.list<Backend>({ prefix: "backend:" })).values()]);

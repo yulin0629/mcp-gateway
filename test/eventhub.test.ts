@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { createServer } from "../src/mcp.ts";
-import { EventHub } from "../src/events.ts";
+import { DISPATCH_EVENT_NAME, EventHub } from "../src/events.ts";
 
 // Map-backed stand-in for Durable Object storage; values are cloned like the real one.
 class Storage {
@@ -19,13 +19,13 @@ class Storage {
   subs() { return [...this.map.keys()].filter((k) => k.startsWith("sub:")); }
 }
 
-const ENV = { FXTWITTER_TOKEN: "fx-token" };
+const ENV = { FXTWITTER_TOKEN: "fx-token", DISPATCH_RECEIVER_GRANT: "p1", DISPATCH_SENDER_GRANT: "sender" };
 const SECRET = "whsec_" + btoa("k".repeat(32));
 const echo = (body: any) => Response.json(body.type === "verification" ? { challenge: body.challenge } : {});
 
 // Backends answer with one read-only tool whose text is state.text; everything else is the webhook receiver.
 function world(t: any) {
-  const state = { text: "v1", hooks: [] as { url: string; redirect: string; body: any }[], receiver: echo as (body: any) => Response | Promise<Response> };
+  const state = { pairActive: true, text: "v1", hooks: [] as { url: string; redirect: string; body: any }[], receiver: echo as (body: any) => Response | Promise<Response> };
   t.mock.method(globalThis, "fetch", async (input: Request | string, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input, init);
     const body = await request.json() as any;
@@ -38,7 +38,15 @@ function world(t: any) {
     return state.receiver(body);
   });
   const storage = new Storage();
-  const hub = new EventHub({ storage }, ENV);
+  const oauth = { idFromName: () => "oauth", get: () => ({
+    fetch: async (url: string, init?: RequestInit) => {
+      if (!url.endsWith("/internal/dispatch-access")) return new Response(null, { status: 404 });
+      const pair = JSON.parse(String(init?.body));
+      return new Response(null, { status: state.pairActive && pair.sender === "sender" && pair.receiver === "p1" &&
+        pair.profile === "personal" ? 204 : 403 });
+    },
+  }) };
+  const hub = new EventHub({ storage }, { ...ENV, EVENT_HUB: {}, OAUTH_STATE: oauth });
   const post = async (path: string, body: unknown) =>
     (await hub.fetch(new Request(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) }))).json() as Promise<any>;
   const input = (id: string, over: Record<string, unknown> = {}) => ({
@@ -47,7 +55,7 @@ function world(t: any) {
   });
   // Make every stored subscription due now.
   const due = () => { for (const key of storage.subs()) storage.map.get(key).nextRun = 0; };
-  return { state, storage, hub, post, input, due };
+  return { state, storage, hub, oauth, post, input, due };
 }
 
 test("subscribe needs the receiver to echo the challenge, and delivery never follows a redirect", async (t) => {
@@ -179,4 +187,174 @@ test("subscription ids belong to the grant and ignore how defaults are spelled",
   const short = await subscribe("p1", { server: "fxtwitter", tool: "get_post" });
   assert.equal(await subscribe("p1", { server: "fxtwitter", tool: "get_post", arguments: {}, interval_minutes: 15 }), short);
   assert.notEqual(await subscribe("p2", { server: "fxtwitter", tool: "get_post" }), short);
+});
+
+test("dispatch delivers immediately to one authorized recipient and deduplicates retries", async (t) => {
+  const { state, storage, post, input } = world(t);
+  const recipient = "dispatch_sub";
+  const dispatchInput = input("dispatch_sub", { eventName: DISPATCH_EVENT_NAME, args: {}, hash: "" });
+  assert.ok((await post("/subscribe", dispatchInput)).result);
+  const before = state.hooks.length;
+  const request = { sender: "sender", profile: "personal", recipient, issue_id: "YIC-458", event_id: "dispatch-1" };
+  const sent = await post("/dispatch", request);
+  assert.deepEqual(sent.result, { eventId: "dispatch-1", delivered: true, duplicate: false, attempts: 1 });
+  assert.equal(state.hooks.length, before + 1);
+  const event = state.hooks.at(-1)!.body;
+  assert.deepEqual(event.data, { issue_id: "YIC-458" });
+  assert.equal(event.name, DISPATCH_EVENT_NAME);
+  assert.equal(event.eventId, "dispatch-1");
+
+  const duplicate = await post("/dispatch", request);
+  assert.deepEqual(duplicate.result, { eventId: "dispatch-1", delivered: true, duplicate: true, attempts: 1 });
+  assert.equal(state.hooks.length, before + 1, "the same event id cannot trigger a second delivery");
+
+  const stranger = await post("/dispatch", { ...request, sender: "different-grant", event_id: "other-event" });
+  assert.ok(stranger.error, "a different grant with the same profile cannot dispatch");
+  const refused = await post("/dispatch", { ...request, profile: "work", event_id: "dispatch-2" });
+  assert.equal(refused.error.code, -32602);
+  assert.equal(state.hooks.length, before + 1, "a sender from another profile cannot reach the recipient");
+  assert.equal(storage.map.get("sub:dispatch_sub").lastError, null);
+});
+
+test("the MCP event contract lists and subscribes to dispatch.requested without touching a backend", async (t) => {
+  const { state, storage, hub, oauth } = world(t);
+  const namespace = { idFromName: () => "events", get: () => ({ fetch: (url: string, init?: RequestInit) => hub.fetch(new Request(url, init)) }) };
+  const handler = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace, OAUTH_STATE: oauth }, { id: "p1", profile: "personal" }), { legacy: "stateless" });
+  let id = 0;
+  const call = async (method: string, params: Record<string, unknown>) => {
+    const response = await handler.fetch(new Request("https://gateway.test/mcp", {
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params: { ...params, _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } } }),
+    }));
+    const text = await response.text();
+    const line = text.split(/\r?\n/).filter((entry) => entry.startsWith("data:")).at(-1);
+    return JSON.parse(line ? line.slice(5) : text) as any;
+  };
+  const listed = await call("events/list", {});
+  assert.deepEqual(listed.result.events.map((event: any) => event.name), ["tool_result.changed", DISPATCH_EVENT_NAME]);
+  const subscribed = await call("events/subscribe", {
+    name: DISPATCH_EVENT_NAME,
+    arguments: {},
+    delivery: { mode: "webhook", url: "https://receiver.example.com/hook", secret: SECRET },
+  });
+  assert.ok(subscribed.result.id);
+  assert.equal(storage.map.get(`sub:${subscribed.result.id}`).eventName, DISPATCH_EVENT_NAME);
+  assert.equal(state.hooks.at(-1)!.body.type, "verification");
+  const sender = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace }, { id: "sender", profile: "personal" }), { legacy: "stateless" });
+  const issue = crypto.randomUUID();
+  const event = crypto.randomUUID();
+  const dispatch = async (inputResponses?: Record<string, unknown>, issue_id = issue, event_id = event) => {
+    const response = await sender.fetch(new Request("https://gateway.test/mcp", {
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "request_dispatch" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "request_dispatch", inputResponses,
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": { elicitation: { form: {} } } },
+        arguments: { recipient: subscribed.result.id, issue_id, event_id } } }),
+    }));
+    const raw = await response.text();
+    const line = raw.split(/\r?\n/).filter(entry => entry.startsWith("data:")).at(-1);
+    return JSON.parse(line ? line.slice(5) : raw).result;
+  };
+  const prompt = await dispatch();
+  assert.equal(prompt.resultType, "input_required");
+  const [key, form] = Object.entries(prompt.inputRequests)[0] as [string, any];
+  for (const value of [issue, event, subscribed.result.id]) assert.ok(form.params.message.includes(value));
+  const approval = { [key]: { action: "accept", content: { approve: true } } };
+  assert.equal((await dispatch({ [key]: { action: "decline" } })).isError, true);
+  assert.equal((await dispatch(approval, crypto.randomUUID())).isError, true);
+  assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 0);
+  const started = Date.now();
+  assert.equal(JSON.parse((await dispatch(approval)).content[0].text).delivered, true);
+  const received = Date.now();
+  assert.equal(JSON.parse((await dispatch(approval, issue.toUpperCase(), event.toUpperCase())).content[0].text).duplicate, true);
+  const deliveries = state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME);
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].body.eventId, event);
+  assert.deepEqual(deliveries[0].body.data, { issue_id: issue });
+  t.diagnostic(JSON.stringify({ isolatedCallback: true, event, issue, started, received }));
+});
+
+test("dispatch retries transient delivery failures at most three times and reports the failure", async (t) => {
+  const { state, storage, post, input } = world(t);
+  const recipient = "dispatch_sub";
+  assert.ok((await post("/subscribe", input("dispatch_sub", { eventName: DISPATCH_EVENT_NAME, args: {}, hash: "" }))).result);
+  const before = state.hooks.length;
+  state.receiver = () => new Response("down", { status: 503 });
+  const failed = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issue_id: "YIC-458", event_id: "dispatch-2" });
+  assert.deepEqual(failed.result, { eventId: "dispatch-2", delivered: false, duplicate: false, attempts: 3, error: "http_5xx" });
+  assert.equal(state.hooks.length, before + 3);
+  assert.equal(storage.map.get("sub:dispatch_sub").lastError, "http_5xx");
+  // A later confirmed retry under the same event ID gets a new budget and reaches the recovered receiver.
+  state.receiver = () => new Response(null, { status: 200 });
+  const retried = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issue_id: "YIC-458", event_id: "dispatch-2" });
+  assert.deepEqual(retried.result, { eventId: "dispatch-2", delivered: true, duplicate: false, attempts: 1 });
+  assert.equal(state.hooks.length, before + 4);
+  assert.equal(state.hooks.at(-1).body.eventId, "dispatch-2");
+  assert.equal(storage.map.get("sub:dispatch_sub").lastError, null);
+  const duplicate = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issue_id: "YIC-458", event_id: "dispatch-2" });
+  assert.deepEqual(duplicate.result, { eventId: "dispatch-2", delivered: true, duplicate: true, attempts: 1 });
+  assert.equal(state.hooks.length, before + 4);
+});
+
+test("a retry deadline on the last attempt still holds back a retry of the failed handoff", async (t) => {
+  const { state, post, input } = world(t);
+  await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  let calls = 0;
+  state.receiver = () => ++calls < 3 ? new Response(null, { status: 503 })
+    : new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+  const req = { sender: "sender", profile: "personal", recipient: "target", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  const failed = (await post("/dispatch", req)).result;
+  assert.equal(failed.attempts, 3);
+  assert.ok(Date.parse(failed.retryAfter) > Date.now());
+  const early = (await post("/dispatch", req)).result;
+  assert.equal(early.duplicate, true);
+  assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 3);
+});
+
+test("an expired dispatch subscription never falls through to another live subscription", async (t) => {
+  const { storage, post, input } = world(t);
+  const recipient = "dispatch_a";
+  assert.ok((await post("/subscribe", input("dispatch_a", { eventName: DISPATCH_EVENT_NAME, args: {}, hash: "" }))).result);
+  const second = await post("/subscribe", input("dispatch_b", { eventName: DISPATCH_EVENT_NAME, args: {}, hash: "" }));
+  assert.ok(second.result);
+  await storage.put("sub:dispatch_a", { ...storage.map.get("sub:dispatch_a"), expires: Date.now() - 1 });
+  const expired = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issue_id: "YIC-458", event_id: "dispatch-3" });
+  assert.equal(expired.error.code, -32602);
+});
+
+test("removing a subscription during a transient failure stops the retry", async (t) => {
+  const { state, post, input } = world(t);
+  await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  state.receiver = async () => {
+    await post("/unsubscribe", { id: "target" });
+    return new Response(null, { status: 503 });
+  };
+  const sent = await post("/dispatch", { sender: "sender", profile: "personal", recipient: "target",
+    issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
+  assert.equal(sent.result.attempts, 1);
+  assert.equal(sent.result.error, "inactive");
+});
+
+
+test("revoking OAuth access after one transient failure prevents another POST", async (t) => {
+  const { state, post, input } = world(t);
+  await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  state.receiver = () => { state.pairActive = false; return new Response(null, { status: 503 }); };
+  const sent = await post("/dispatch", { sender: "sender", profile: "personal", recipient: "target",
+    issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
+  assert.equal(sent.result.error, "inactive");
+  assert.equal(state.hooks.filter(hook => hook.body.name === DISPATCH_EVENT_NAME).length, 1);
+});
+
+test("a callback retry deadline defers further attempts of that event", async (t) => {
+  const { state, storage, post, input } = world(t);
+  await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  state.receiver = () => new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+  const req = { sender: "sender", profile: "personal", recipient: "target", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  const result = (await post("/dispatch", req)).result;
+  assert.equal(result.attempts, 1);
+  assert.ok(Date.parse(result.retryAfter) > Date.now());
+  assert.equal(storage.map.get("sub:target").lastError, "http_429");
+  assert.equal((await post("/dispatch", req)).result.attempts, 1);
+  assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 1);
 });

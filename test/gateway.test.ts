@@ -88,6 +88,30 @@ test("modern era: discover, fixed tool list, search and call", async (t) => {
   assert.equal(hidden.result.isError, true, "a backend outside the profile is unknown");
 });
 
+test("request_dispatch is a destructive, explicitly authorized gateway tool", async (t) => {
+  const calls: { path: string; body: any }[] = [];
+  const env = {
+    ...ENV, DISPATCH_SENDER_GRANT: "p1", DISPATCH_RECEIVER_GRANT: "another",
+    EVENT_HUB: {
+      idFromName: () => "events",
+      get: () => ({ fetch: async (url: string, init?: RequestInit) => {
+        calls.push({ path: new URL(url).pathname, body: JSON.parse(String(init?.body)) });
+        return Response.json({ result: { eventId: "15378e50-e189-4648-ad3a-fcf44f1de01e", delivered: true, duplicate: false, attempts: 1 } });
+      } }),
+    },
+  };
+  const call = client("personal", env);
+  const listed = await call("tools/list");
+  assert.deepEqual(listed.result.tools.map((tool: any) => tool.name), ["search_tools", "call_tool", "call_write_tool", "request_dispatch"]);
+  assert.equal(listed.result.tools.at(-1).annotations.destructiveHint, true);
+  const refused = await call("tools/call", { name: "request_dispatch", arguments: {
+    recipient: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID(), authorized: true,
+  } });
+  assert.equal(refused.result.isError, true);
+  assert.equal(calls.length, 0, "a caller-supplied authorization flag cannot dispatch");
+
+});
+
 test("work and all profiles reach the work backend", async (t) => {
   backend(t, { text: "v1", calls: [] });
   for (const profile of ["work", "all"]) {
@@ -197,6 +221,9 @@ test("skills: one skill per reachable backend, read on demand", async (t) => {
 });
 
 test("a call that times out while the backend is still sending says the call may still be running", async (t) => {
+  // A real connection keeps Node alive while AbortSignal.timeout's unref'ed timer is pending.
+  const socketLifetime = setTimeout(() => {}, 500);
+  t.after(() => clearTimeout(socketLifetime));
   t.mock.method(globalThis, "fetch", async (input: Request) => {
     // Headers arrive at once, the body never ends: the gateway gives up during the body read.
     const body = new ReadableStream({ start(controller) {

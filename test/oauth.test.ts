@@ -661,3 +661,31 @@ test("cleanup drops the used refresh tokens of a grant that has ended", async ()
   await f.state.alarm();
   assert.equal(await used(), 0);
 });
+
+test("dispatch requires two live grants for the same main resource, generation, profile and scope", async () => {
+  const f = setup();
+  async function connect() {
+    const { client, code } = await f.grant();
+    const tokens = await (await f.exchange(client, code)).json();
+    const family = (await (await f.check(tokens.access_token)).json()).id;
+    return { family, client, tokens };
+  }
+  const sender = await connect();
+  const receiver = await connect();
+  Object.assign(f.env, { DISPATCH_SENDER_GRANT: sender.family, DISPATCH_RECEIVER_GRANT: receiver.family });
+  const access = (profile = "personal") => f.send("/internal/dispatch-access", { method: "POST", body: JSON.stringify({ profile, sender: sender.family, receiver: receiver.family }) });
+  assert.equal((await access()).status, 204);
+  assert.equal((await access("work")).status, 403);
+  f.env.OAUTH_GENERATION = "rotated";
+  assert.equal((await access()).status, 403);
+  f.env.OAUTH_GENERATION = "test-generation";
+  const key = `family:${sender.family}`;
+  const live = await f.storage.get<any>(key);
+  for (const change of [{ scope: "other" }, { resource: "https://gateway.test/other" }, { expires: 0 }, { revoked: true }]) {
+    await f.storage.put(key, { ...live, ...change });
+    assert.equal((await access()).status, 403);
+  }
+  await f.storage.put(key, live);
+  await f.post("/oauth/revoke", { client_id: receiver.client, token: receiver.tokens.refresh_token });
+  assert.equal((await access()).status, 403);
+});
