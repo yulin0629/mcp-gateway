@@ -13,6 +13,9 @@ for shell on the owner's machines (see below).
   tool list at connect time still reach every backend, and the context cost stays constant.
 - **Skills** (`io.modelcontextprotocol/skills`). One skill per backend, generated from its live tool list
   plus the notes in `src/backends.ts`. Clients load a skill only when they need that backend.
+  A machine advertising all four Codex Remote tools includes their dispatch workflow in its skill.
+  The gateway forwards the existing grant ID and read/write action to that machine; the machine
+  owner selects allowed grants, Codex identity and project roots in DevSpace.
 - **Events** (`io.modelcontextprotocol/events`). One event type, `tool_result.changed`: watch a read-only
   backend tool with fixed arguments and fire when its result changes. Delivery by poll (stateless, the
   cursor is the result hash) or webhook (signed with Standard Webhooks, checked on a Durable Object alarm).

@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import type { Tool } from "@modelcontextprotocol/server";
 import { SkillsExtension, skillEntry } from "@modelcontextprotocol/server/ext/skills";
 import { z } from "zod";
-import { visible } from "./backends.ts";
+import { BACKENDS, visible } from "./backends.ts";
 import type { Backend } from "./backends.ts";
 import { registerEvents } from "./events.ts";
 import type { Principal } from "./oauth.ts";
@@ -42,14 +42,36 @@ function score(query: string, backend: Backend, tool: UpstreamTool): number {
   return total;
 }
 
+const REMOTE_TOOLS = ["codex_remote_start", "codex_remote_status", "codex_remote_followup", "codex_remote_interrupt"];
+function remoteMachine(backend: Backend): boolean {
+  return BACKENDS.includes(backend) && backend.profiles.includes("machines");
+}
+
+function hasCodexRemote(entry: Catalog): boolean {
+  return remoteMachine(entry.backend) && REMOTE_TOOLS.every(name => entry.tools.some(tool => tool.name === name));
+}
+
+function skillSummary(entry: Catalog): string {
+  return hasCodexRemote(entry)
+    ? entry.backend.summary + " Dispatch and follow persistent, mobile-visible Codex Remote sessions."
+    : entry.backend.summary;
+}
+
 export function skillMarkdown(entry: Catalog): string {
   const { backend, tools } = entry;
   const lines = [
-    "---", `name: ${backend.id}`, `description: ${JSON.stringify(backend.summary)}`, "---", "",
+    "---", `name: ${backend.id}`, `description: ${JSON.stringify(skillSummary(entry))}`, "---", "",
     `# ${backend.title}`, "", backend.summary, "",
     `Every tool below is reached through the gateway. Read-only tools: \`call_tool\` with server \`${backend.id}\`.`,
     "Tools marked (writes): `call_write_tool`. Call `search_tools` with this server to get a tool's full argument schema.", "",
   ];
+  if (hasCodexRemote(entry)) lines.push(
+    "## Codex Remote", "",
+    "Use Remote when the user wants a persistent session on this machine visible in mobile Codex. CLI workers run terminal jobs; Cloud runs hosted tasks.",
+    "Look up codex_remote tools with search_tools on the authorized machine. Use its open_workspace receipt. Confirm the task, Linear issue and target with the user before each dispatch, follow-up or interruption; an explicit request covering this exact action is sufficient.",
+    "Submit writes through call_write_tool. Use a fresh UUID per action and the same UUID on retries. Read codex_remote_status with call_tool using the request and workspace IDs. Keep the native thread and turn receipts with the issue.",
+    "Steer addresses the active turn; new_turn submits a separate turn after completion. An interrupt receipt acknowledges the request. Check native status for the outcome. An unconfirmed write must never be resubmitted with a new key.", ""
+  );
   if (backend.notes) lines.push("## Notes", "", backend.notes, "");
   lines.push("## Tools", "");
   for (const tool of tools) {
@@ -148,7 +170,8 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
     if (!tool) return text(`${id} has no tool "${name}". Tools: ${entry.tools.map((t) => t.name).join(", ")}`, true);
     if (!write && !readOnly(tool)) return text(`${id}.${name} changes data. Call it with call_write_tool.`, true);
     try {
-      return await callTool(env, backend, name, args ?? {}, principal.client) as ToolResult;
+      const dispatch = remoteMachine(backend) && REMOTE_TOOLS.includes(name) ? { grant: principal.id, write } : undefined;
+      return await callTool(env, backend, name, args ?? {}, principal.client, dispatch) as ToolResult;
     } catch (err) {
       if (err instanceof UpstreamError) return text(err.message, true);
       throw err;
@@ -187,7 +210,7 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
         // Clients that discover through resources/list instead of skills/list.
         listResources: async () => (await every()).filter((e) => !e.error).map((e) => {
           const text = skillMarkdown(e);
-          return { uri: `skill://${e.backend.id}/SKILL.md`, name: `${e.backend.id}/SKILL.md`, description: e.backend.summary,
+          return { uri: `skill://${e.backend.id}/SKILL.md`, name: `${e.backend.id}/SKILL.md`, description: skillSummary(e),
             mimeType: "text/markdown", size: new TextEncoder().encode(text).length };
         }),
       },
