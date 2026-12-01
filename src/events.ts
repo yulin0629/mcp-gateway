@@ -443,7 +443,7 @@ export class EventHub {
       expires: now + TTL_MS, status: "pending", attempts: 0 };
     // A confirmed retry of a failed handoff gets a new attempt budget under the same event ID,
     // so a receiver that already has it can still deduplicate.
-    const reopened = record.status === "failed";
+    const reopened = record.status === "failed" && !(record.retryAt && record.retryAt > now);
     if (reopened) { record.status = "pending"; record.attempts = 0; delete record.error; }
     const receipt = () => ({ result: { eventId: record.eventId, delivered: record.status === "delivered", duplicate: !!previous && !reopened,
       attempts: record.attempts, ...(record.retryAt ? { retryAfter: new Date(record.retryAt).toISOString() } : {}), ...(record.error ? { error: record.error } : {}) } });
@@ -474,12 +474,15 @@ export class EventHub {
       if (sent.ok) { record.status = "delivered"; delete record.error; break; }
       record.error = sent.reason;
       if (!retryable(sent.reason)) break;
-      if (sent.retryAt && record.attempts < DISPATCH_RETRY_DELAYS_MS.length) {
+      if (sent.retryAt) {
         if (sent.retryAt >= record.expires) break;
+        // Kept on a failed record too, so a reopened retry cannot send before the receiver's deadline.
         record.retryAt = sent.retryAt;
-        await this.storage.put(dedupeKey, record);
-        await noteOutcome();
-        return receipt();
+        if (record.attempts < DISPATCH_RETRY_DELAYS_MS.length) {
+          await this.storage.put(dedupeKey, record);
+          await noteOutcome();
+          return receipt();
+        }
       }
     }
     if (record.status === "pending") record.status = "failed";

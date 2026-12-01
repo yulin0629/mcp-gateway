@@ -296,6 +296,21 @@ test("dispatch retries transient delivery failures at most three times and repor
   assert.equal(state.hooks.length, before + 4);
 });
 
+test("a retry deadline on the last attempt still holds back a retry of the failed handoff", async (t) => {
+  const { state, post, input } = world(t);
+  await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  let calls = 0;
+  state.receiver = () => ++calls < 3 ? new Response(null, { status: 503 })
+    : new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+  const req = { sender: "sender", profile: "personal", recipient: "target", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  const failed = (await post("/dispatch", req)).result;
+  assert.equal(failed.attempts, 3);
+  assert.ok(Date.parse(failed.retryAfter) > Date.now());
+  const early = (await post("/dispatch", req)).result;
+  assert.equal(early.duplicate, true);
+  assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 3);
+});
+
 test("an expired dispatch subscription never falls through to another live subscription", async (t) => {
   const { storage, post, input } = world(t);
   const recipient = "dispatch_a";
