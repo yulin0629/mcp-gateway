@@ -261,7 +261,7 @@ export class OAuthState {
       const pair = await request.json() as { sender: string; receiver: string; profile: string };
       const { profile } = pair;
       const { DISPATCH_SENDER_GRANT: sender, DISPATCH_RECEIVER_GRANT: receiver } = this.env;
-      if (!sender || !receiver || sender === receiver || sender !== pair.sender || receiver !== pair.receiver || !profilesFor(RESOURCE).includes(profile)) return new Response(null, { status: 403 });
+      if (!sender || !receiver || sender !== pair.sender || receiver !== pair.receiver || !profilesFor(RESOURCE).includes(profile)) return new Response(null, { status: 403 });
       const families = await Promise.all([sender, receiver].map(id => this.storage.get<Family>(`family:${id}`)));
       const allowed = families.every(family => live(family) && !family.revoked && family.resource === RESOURCE &&
         family.profile === profile && family.scope === SCOPE && family.generation === generation);

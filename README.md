@@ -26,9 +26,11 @@ for shell on the owner's machines (see below).
 ## Dispatch a Linear issue
 
 Dispatch is disabled by default. After owner approval, set the Worker variables `DISPATCH_SENDER_GRANT`
-and `DISPATCH_RECEIVER_GRANT` to the respective connector IDs from the admin dashboard. Use two distinct
-active grants on `/mcp` with the same profile. The receiver can subscribe and the sender can publish.
-If the chat and Dot share a grant, this route stays disabled.
+and `DISPATCH_RECEIVER_GRANT` to connector IDs from the admin dashboard: active grants on `/mcp` with the
+same profile. With two grants, the receiver can subscribe and only the sender can publish. When the chat and
+Dot share a grant (one ChatGPT account), set both variables to that grant; it can then publish to its own
+subscription. Every send still needs the in-chat confirmation, and the 256-receipt cap bounds a loop to 256
+events a day.
 
 Rescan the plugin and have the intended Dot subscribe to `dispatch.requested` with empty arguments.
 The receiver renews before `refreshBefore` (up to 24 hours). Save the subscription ID from that setup as the sender's destination. Use a trusted ChatGPT connector with MCP form elicitation. For an explicitly approved handoff, pass that destination as `recipient`, the Linear issue

@@ -97,7 +97,7 @@ const dispatchConfig = {
 };
 
 export async function createServer(env: UpstreamEnv, principal: Principal): Promise<McpServer> {
-  const canDispatch = dispatchRole(env, principal) === "sender";
+  const canDispatch = dispatchRole(env, principal).send;
   const server = new McpServer({ name: "mcp-gateway", version: "0.1.0" }, {
     instructions: `This gateway fronts several MCP servers. Call search_tools to see the catalog and argument schemas, then call_tool (read-only) or call_write_tool (writes). Each server also has a skill with usage notes.${canDispatch ? " request_dispatch is a destructive, explicitly authorized handoff to one configured recipient." : ""}`,
   });

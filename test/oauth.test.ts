@@ -689,3 +689,15 @@ test("dispatch requires two live grants for the same main resource, generation, 
   await f.post("/oauth/revoke", { client_id: receiver.client, token: receiver.tokens.refresh_token });
   assert.equal((await access()).status, 403);
 });
+
+test("one live grant can be both dispatch sender and receiver", async () => {
+  const f = setup();
+  const { client, code } = await f.grant();
+  const tokens = await (await f.exchange(client, code)).json();
+  const family = (await (await f.check(tokens.access_token)).json()).id;
+  Object.assign(f.env, { DISPATCH_SENDER_GRANT: family, DISPATCH_RECEIVER_GRANT: family });
+  const access = () => f.send("/internal/dispatch-access", { method: "POST", body: JSON.stringify({ profile: "personal", sender: family, receiver: family }) });
+  assert.equal((await access()).status, 204);
+  await f.post("/oauth/revoke", { client_id: client, token: tokens.refresh_token });
+  assert.equal((await access()).status, 403);
+});
