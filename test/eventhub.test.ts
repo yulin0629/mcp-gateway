@@ -284,9 +284,16 @@ test("dispatch retries transient delivery failures at most three times and repor
   assert.deepEqual(failed.result, { eventId: "dispatch-2", delivered: false, duplicate: false, attempts: 3, error: "http_5xx" });
   assert.equal(state.hooks.length, before + 3);
   assert.equal(storage.map.get("sub:dispatch_sub").lastError, "http_5xx");
+  // A later confirmed retry under the same event ID gets a new budget and reaches the recovered receiver.
+  state.receiver = () => new Response(null, { status: 200 });
+  const retried = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issue_id: "YIC-458", event_id: "dispatch-2" });
+  assert.deepEqual(retried.result, { eventId: "dispatch-2", delivered: true, duplicate: false, attempts: 1 });
+  assert.equal(state.hooks.length, before + 4);
+  assert.equal(state.hooks.at(-1).body.eventId, "dispatch-2");
+  assert.equal(storage.map.get("sub:dispatch_sub").lastError, null);
   const duplicate = await post("/dispatch", { sender: "sender", profile: "personal", recipient, issue_id: "YIC-458", event_id: "dispatch-2" });
-  assert.deepEqual(duplicate.result, { eventId: "dispatch-2", delivered: false, duplicate: true, attempts: 3, error: "http_5xx" });
-  assert.equal(state.hooks.length, before + 3);
+  assert.deepEqual(duplicate.result, { eventId: "dispatch-2", delivered: true, duplicate: true, attempts: 1 });
+  assert.equal(state.hooks.length, before + 4);
 });
 
 test("an expired dispatch subscription never falls through to another live subscription", async (t) => {
@@ -325,13 +332,14 @@ test("revoking OAuth access after one transient failure prevents another POST", 
 });
 
 test("a callback retry deadline defers further attempts of that event", async (t) => {
-  const { state, post, input } = world(t);
+  const { state, storage, post, input } = world(t);
   await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
   state.receiver = () => new Response(null, { status: 429, headers: { "Retry-After": "60" } });
   const req = { sender: "sender", profile: "personal", recipient: "target", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
   const result = (await post("/dispatch", req)).result;
   assert.equal(result.attempts, 1);
   assert.ok(Date.parse(result.retryAfter) > Date.now());
+  assert.equal(storage.map.get("sub:target").lastError, "http_429");
   assert.equal((await post("/dispatch", req)).result.attempts, 1);
   assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 1);
 });

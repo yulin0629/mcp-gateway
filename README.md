@@ -14,7 +14,10 @@ for shell on the owner's machines (see below).
 - **Events** (`io.modelcontextprotocol/events`). `tool_result.changed` watches the entire result of a read-only
   backend tool. Clients can poll with the result hash as a cursor or receive signed webhooks when the alarm finds
   a change. Live counters can trigger a change on almost every check. The receiving grant in a dispatch pair
-  can also subscribe to the webhook-only `dispatch.requested` event.
+  can also subscribe to the webhook-only `dispatch.requested` event. Revoking a grant from the admin dashboard,
+  or changing its profile there, deletes its webhook subscriptions at once. A grant that ends another way (refresh
+  token replay, a new `OAUTH_GENERATION`, `/oauth/revoke`, expiry) leaves its watch webhooks running until they
+  expire (at most 24 hours).
 
 - **A failing backend is skipped.** Its tool list is retried once a minute (6 s limit); the other
   backends keep working and `search_tools` reports it as unavailable.
@@ -36,7 +39,7 @@ The signed event carries the issue UUID. The Dot reads the issue through its own
 
 EventHub pushes immediately, checks both grants before each attempt, and retries transient failures up to
 three total attempts. When a transient response specifies a future retry time, the tool returns
-`retryAfter`; retry the same event ID after that time. While the route is active, a duplicate request returns its recorded result for 24 hours (up to 256 retained receipts). An inactive route cannot confirm a previous delivery. If the receiver accepts
+`retryAfter`; retry the same event ID after that time. While the route is active, a duplicate request returns its recorded result for 24 hours (up to 256 retained receipts); after a failed result, a confirmed retry with the same event ID starts a new three-attempt budget. An inactive route cannot confirm a previous delivery. If the receiver accepts
 a request but its acknowledgement is lost, another copy can arrive with the same event ID. Before applying
 a side effect the receiver must recognize that ID, for example from a receipt on the same Linear issue.
 A successful tool result means the callback acknowledged delivery. Check the Dot session separately.

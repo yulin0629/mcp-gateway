@@ -441,7 +441,11 @@ export class EventHub {
     if (previous && (previous.issueId !== input.issue_id || previous.recipient !== input.recipient)) return { error: { code: INVALID_PARAMS, message: "Event ID already used for a different handoff" } };
     const record: DispatchRecord = previous ?? { eventId: input.event_id, issueId: input.issue_id, recipient: input.recipient, timestamp: new Date(now).toISOString(),
       expires: now + TTL_MS, status: "pending", attempts: 0 };
-    const receipt = () => ({ result: { eventId: record.eventId, delivered: record.status === "delivered", duplicate: !!previous,
+    // A confirmed retry of a failed handoff gets a new attempt budget under the same event ID,
+    // so a receiver that already has it can still deduplicate.
+    const reopened = record.status === "failed";
+    if (reopened) { record.status = "pending"; record.attempts = 0; delete record.error; }
+    const receipt = () => ({ result: { eventId: record.eventId, delivered: record.status === "delivered", duplicate: !!previous && !reopened,
       attempts: record.attempts, ...(record.retryAt ? { retryAfter: new Date(record.retryAt).toISOString() } : {}), ...(record.error ? { error: record.error } : {}) } });
     if (record.status !== "pending" || (record.retryAt && record.retryAt > now)) return receipt();
     delete record.retryAt;
@@ -450,6 +454,13 @@ export class EventHub {
     }
     await this.schedule(record.expires);
     const event = { eventId: record.eventId, name: DISPATCH_EVENT_NAME, timestamp: record.timestamp, data: { issue_id: record.issueId }, cursor: null };
+    const noteOutcome = async () => {
+      const current = await this.storage.get<Subscription>(key);
+      if (!active(current)) return;
+      const patch = record.status === "delivered" ? { lastDeliveryAt: new Date().toISOString(), lastError: null, failedSince: undefined }
+        : { lastError: record.error, failedSince: current.failedSince ?? new Date().toISOString() };
+      await this.storage.put(key, { ...current, ...patch });
+    };
     record.error = "unconfirmed";
     while (record.attempts < DISPATCH_RETRY_DELAYS_MS.length) {
       await wait(DISPATCH_RETRY_DELAYS_MS[record.attempts]);
@@ -467,17 +478,13 @@ export class EventHub {
         if (sent.retryAt >= record.expires) break;
         record.retryAt = sent.retryAt;
         await this.storage.put(dedupeKey, record);
+        await noteOutcome();
         return receipt();
       }
     }
     if (record.status === "pending") record.status = "failed";
     await this.storage.put(dedupeKey, record);
-    const current = await this.storage.get<Subscription>(key);
-    if (active(current)) {
-      const patch = record.status === "delivered" ? { lastDeliveryAt: new Date().toISOString(), lastError: null, failedSince: undefined }
-        : { lastError: record.error, failedSince: current.failedSince ?? new Date().toISOString() };
-      await this.storage.put(key, { ...current, ...patch });
-    }
+    await noteOutcome();
     return receipt();
   }
 
@@ -516,7 +523,8 @@ export class EventHub {
           const event = await occurrence(args, snap, `${sub.hash}\n${sub.lastDeliveryAt ?? ""}`, null);
           const result = await post(sub, event.eventId, event);
           if (result.ok) Object.assign(patch, { hash: snap.hash, lastDeliveryAt: new Date().toISOString(), lastError: null, failedSince: undefined });
-          else Object.assign(patch, { lastError: result.reason, failedSince: sub.failedSince ?? new Date().toISOString() });
+          // Watch subscribers have always seen a 429 as http_4xx; only dispatch reports http_429.
+          else Object.assign(patch, { lastError: result.reason === "http_429" ? "http_4xx" : result.reason, failedSince: sub.failedSince ?? new Date().toISOString() });
         }
       } catch { /* backend or tool failure: try again on the next run */ }
       // The awaits above can take seconds. Re-read so an unsubscribe is not undone and a refresh keeps its new expiry.
