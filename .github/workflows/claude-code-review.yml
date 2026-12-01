@@ -48,6 +48,7 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           claude_args: |
             --model opus
+            --effort xhigh
             --max-turns 50
             --disallowedTools "Agent"
             --allowedTools "Read,Glob,Grep,mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
@@ -56,12 +57,17 @@ jobs:
 
             The pull request is checked out in the current directory. Read the diff with `gh pr diff ${{ github.event.pull_request.number }}`, and read the surrounding files with Read, Grep and Glob to verify every suspected issue before you report it.
 
+            Review with an adversarial mindset—do not stop at checking whether the code matches the author's stated intent:
+            - Challenge every trust assumption the pull request introduces or relies on: check whether the server enforces authentication, authorization, confirmation, and invariants itself instead of trusting caller-supplied flags, headers, hints, or client behavior.
+            - Probe failure modes: concurrency and race conditions, retries and partial failures, large or malformed inputs, and edge cases that break behavior.
+            - Check for regressions and broken contracts with existing code or tests.
+
             Report only what this pull request introduces:
-            - bugs, logic errors, race conditions and edge cases that break behaviour
-            - security problems (a bypass of authentication or authorization, injection, a leaked secret, an unsafe default)
+            - bugs, logic errors, race conditions, and concrete edge-case failures
+            - security problems and unverified trust assumptions (authentication/authorization bypass, injection, leaked secrets, unsafe defaults)
             - regressions and broken contracts with existing code or tests
 
-            Do not report style, refactoring preferences, problems that existed before, or anything you could not verify in the code. Review this commit even when earlier review comments exist on the pull request.
+            If a real failure mode or broken trust boundary only triggers under an edge condition (such as large inputs, concurrency, or a misbehaving caller), still report it and state the exact trigger condition and impact—do not silently drop it. Do not report style nits, refactoring preferences, pre-existing problems untouched by this pull request, or speculative claims not grounded in the code. Review this commit even when earlier review comments exist on the pull request.
 
             Posting:
             - For each verified issue, post one inline comment with `mcp__github_inline_comment__create_inline_comment` and `confirmed: true`. Start it with `**Claude review:**`. Add a suggestion block only when the fix is complete in five lines or fewer.
