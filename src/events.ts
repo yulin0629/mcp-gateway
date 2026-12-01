@@ -47,12 +47,14 @@ export const dispatchToolSchema = z.strictObject({
 });
 type DispatchRequest = z.infer<typeof dispatchToolSchema>;
 
-// Pairing is owner-controlled. A receiving connector cannot publish another handoff.
-export function dispatchRole(env: UpstreamEnv, principal: Principal) {
-  if (!env.EVENT_HUB || !env.DISPATCH_SENDER_GRANT || !env.DISPATCH_RECEIVER_GRANT ||
-      env.DISPATCH_SENDER_GRANT === env.DISPATCH_RECEIVER_GRANT || principal.profile === "machines") return;
-  if (principal.id === env.DISPATCH_SENDER_GRANT) return "sender";
-  if (principal.id === env.DISPATCH_RECEIVER_GRANT) return "receiver";
+// Pairing is owner-controlled. A separate receiving grant cannot publish another handoff. One grant set as
+// both (a chat and its Dot in the same ChatGPT account) can send to its own subscription; every send still
+// needs the in-chat confirmation, and the receipt cap bounds a loop to 256 events a day.
+export function dispatchRole(env: UpstreamEnv, principal: Principal): { send: boolean; receive: boolean } {
+  if (!env.EVENT_HUB || !env.DISPATCH_SENDER_GRANT || !env.DISPATCH_RECEIVER_GRANT || principal.profile === "machines") {
+    return { send: false, receive: false };
+  }
+  return { send: principal.id === env.DISPATCH_SENDER_GRANT, receive: principal.id === env.DISPATCH_RECEIVER_GRANT };
 }
 type EventArgs = WatchArgs | DispatchArgs;
 type EventName = typeof EVENT_NAME | typeof DISPATCH_EVENT_NAME;
@@ -427,7 +429,7 @@ export class EventHub {
   private async dispatchNow(input: DispatchInput): Promise<Record<string, unknown>> {
     const now = Date.now();
     const denied = { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
-    if (dispatchRole(this.env, { id: input.sender, profile: input.profile }) !== "sender") return denied;
+    if (!dispatchRole(this.env, { id: input.sender, profile: input.profile }).send) return denied;
     const key = `sub:${input.recipient}`;
     const active = (sub: Subscription | undefined): sub is Subscription => !!sub &&
       sub.eventName === DISPATCH_EVENT_NAME && sub.principal === this.env.DISPATCH_RECEIVER_GRANT &&
@@ -564,7 +566,7 @@ export async function requestDispatch(env: UpstreamEnv, principal: Principal, in
 
 export function registerEvents(server: McpServer, env: UpstreamEnv, principal: Principal): void {
   const watchable = visible(principal.profile).some((backend) => backend.watchable !== false && configured(env, backend));
-  const dispatchable = dispatchRole(env, principal) === "receiver";
+  const dispatchable = dispatchRole(env, principal).receive;
   const subscriptionId = async (event: EventName, args: EventArgs, url: string) =>
     `sub_${(await digest(`${principal.id}\n${url}\n${event}\n${canonical(args)}`)).slice(0, 24)}`;
   if ((env.EVENT_HUB && principal.profile !== "machines") || watchable) {

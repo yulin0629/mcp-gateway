@@ -24,7 +24,7 @@ const SECRET = "whsec_" + btoa("k".repeat(32));
 const echo = (body: any) => Response.json(body.type === "verification" ? { challenge: body.challenge } : {});
 
 // Backends answer with one read-only tool whose text is state.text; everything else is the webhook receiver.
-function world(t: any) {
+function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_GRANT: string } = ENV) {
   const state = { pairActive: true, text: "v1", hooks: [] as { url: string; redirect: string; body: any }[], receiver: echo as (body: any) => Response | Promise<Response> };
   t.mock.method(globalThis, "fetch", async (input: Request | string, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input, init);
@@ -42,11 +42,11 @@ function world(t: any) {
     fetch: async (url: string, init?: RequestInit) => {
       if (!url.endsWith("/internal/dispatch-access")) return new Response(null, { status: 404 });
       const pair = JSON.parse(String(init?.body));
-      return new Response(null, { status: state.pairActive && pair.sender === "sender" && pair.receiver === "p1" &&
+      return new Response(null, { status: state.pairActive && pair.sender === env.DISPATCH_SENDER_GRANT && pair.receiver === env.DISPATCH_RECEIVER_GRANT &&
         pair.profile === "personal" ? 204 : 403 });
     },
   }) };
-  const hub = new EventHub({ storage }, { ...ENV, EVENT_HUB: {}, OAUTH_STATE: oauth });
+  const hub = new EventHub({ storage }, { ...ENV, ...env, EVENT_HUB: {}, OAUTH_STATE: oauth });
   const post = async (path: string, body: unknown) =>
     (await hub.fetch(new Request(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) }))).json() as Promise<any>;
   const input = (id: string, over: Record<string, unknown> = {}) => ({
@@ -309,6 +309,16 @@ test("a retry deadline on the last attempt still holds back a retry of the faile
   const early = (await post("/dispatch", req)).result;
   assert.equal(early.duplicate, true);
   assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 3);
+});
+
+test("one grant set as both sender and receiver can dispatch to its own subscription", async (t) => {
+  const { state, post, input } = world(t, { DISPATCH_SENDER_GRANT: "p1", DISPATCH_RECEIVER_GRANT: "p1" });
+  assert.ok((await post("/subscribe", input("own", { eventName: DISPATCH_EVENT_NAME, args: {}, hash: "" }))).result);
+  const sent = await post("/dispatch", { sender: "p1", profile: "personal", recipient: "own", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
+  assert.equal(sent.result.delivered, true);
+  assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 1);
+  const stranger = await post("/dispatch", { sender: "other", profile: "personal", recipient: "own", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
+  assert.equal(stranger.error.code, -32602);
 });
 
 test("an expired dispatch subscription never falls through to another live subscription", async (t) => {
