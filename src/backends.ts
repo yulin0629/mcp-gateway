@@ -109,7 +109,7 @@ export const BACKENDS: Backend[] = [
   {
     id: "agentmemory",
     title: "Agent Memory",
-    summary: "Recall the owner's cross-session agent memory: sessions, timeline, file history, lessons. One write tool saves a lesson.",
+    summary: "Recall the owner's cross-session agent memory: sessions, timeline, file history, lessons. Two write tools save a lesson or a memory (fact, preference, pattern, architecture, bug, workflow); a near-duplicate memory becomes a new version of the old one; nothing edits or deletes.",
     urlEnv: "AGENTMEMORY_URL",
     tokenEnv: "AGENTMEMORY_TOKEN",
     profiles: ["personal"],

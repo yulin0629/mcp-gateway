@@ -49,7 +49,7 @@ export async function rpc(env: UpstreamEnv, backend: Backend, method: string, pa
     "Mcp-Method": method,
   };
   if (name) headers["Mcp-Name"] = name;
-  // agentmemory adds this to the tags of a lesson saved over MCP; other backends ignore it.
+  // agentmemory records this on a lesson or memory saved over MCP; other backends ignore it.
   if (client) headers["X-AgentMemory-MCP-Client"] = client;
   const binding = backend.binding ? env[backend.binding] as Fetcher | undefined : undefined;
   // A service binding delivers the request without a Host header, and the backends' MCP handler rejects
