@@ -274,6 +274,48 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   t.diagnostic(JSON.stringify({ isolatedCallback: true, event, issue, started, received }));
 });
 
+test("ordinary Chat can prepare a card without elicitation and confirm only the displayed handoff once", async (t) => {
+  const { state, hub, oauth, post, input } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  await post("/subscribe", input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  const ns = { idFromName: () => "events", get: () => ({ fetch: (url: string, init?: RequestInit) => hub.fetch(new Request(url, init)) }) };
+  const handler = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: ns, OAUTH_STATE: oauth }, { id: "sender", profile: "personal" }));
+  const rpc = async (method: string, name: string, params: Record<string, unknown>) => {
+    const response = await handler.fetch(new Request("https://gateway.test/mcp", {
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method, "Mcp-Name": name },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } } }),
+    }));
+    const raw = await response.text();
+    return JSON.parse(raw.split(/\r?\n/).filter(line => line.startsWith("data:")).at(-1)?.slice(5) ?? raw).result;
+  };
+  const tool = (name: string, args: unknown) => rpc("tools/call", name, { name, arguments: args });
+  const args = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  const card = await tool("prepare_dispatch", args);
+  const { proof } = card._meta.dispatchCard;
+  assert.ok(proof);
+  assert.ok(!JSON.stringify(card.content).includes(proof));
+  const listed = await rpc("tools/list", "", {});
+  const uri = listed.tools.find((t: any) => t.name === "prepare_dispatch")._meta.ui.resourceUri;
+  assert.deepEqual(listed.tools.find((t: any) => t.name === "confirm_dispatch")._meta.ui.visibility, ["app"]);
+  const ui = await rpc("resources/read", uri, { uri });
+  assert.equal(ui.contents[0].mimeType, "text/html;profile=mcp-app");
+  assert.match(ui.contents[0].text, /確認送出/);
+  assert.equal((await tool("confirm_dispatch", { proof, issue_id: crypto.randomUUID() })).isError, true);
+  assert.equal((await tool("confirm_dispatch", { proof: crypto.randomUUID() })).isError, true);
+  assert.ok((await post("/confirm-card", { sender: "other", profile: "personal", proof })).error);
+  const deliveries = () => state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME);
+  assert.equal(deliveries().length, 0);
+  const results = await Promise.all([tool("confirm_dispatch", { proof }), tool("confirm_dispatch", { proof })]);
+  assert.equal(results.filter(r => r.isError).length, 1);
+  assert.equal(deliveries().length, 1);
+  assert.equal(deliveries()[0].body.eventId, args.event_id);
+  assert.equal(deliveries()[0].body.data.issue_id, args.issue_id);
+  const fresh = await tool("prepare_dispatch", { ...args, event_id: crypto.randomUUID() });
+  state.pairActive = false;
+  assert.equal((await tool("confirm_dispatch", { proof: fresh._meta.dispatchCard.proof })).isError, true);
+  assert.equal(deliveries().length, 1);
+});
+
 test("dispatch retries transient delivery failures at most three times and reports the failure", async (t) => {
   const { state, storage, post, input } = world(t);
   const recipient = "dispatch_sub";

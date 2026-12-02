@@ -4,7 +4,8 @@ import { SkillsExtension, skillEntry } from "@modelcontextprotocol/server/ext/sk
 import { z } from "zod";
 import { visible } from "./backends.ts";
 import type { Backend } from "./backends.ts";
-import { dispatchRole, dispatchToolSchema, requestDispatch, registerEvents } from "./events.ts";
+import { cardHtml, cardMime, cardUri } from "./dispatch-card.ts";
+import { cardConfirmationSchema, dispatchRole, dispatchToolSchema, requestDispatch, registerEvents } from "./events.ts";
 import { digest } from "./oauth.ts";
 import type { Principal } from "./oauth.ts";
 import { UpstreamError, callTool, configured, listTools } from "./upstream.ts";
@@ -96,6 +97,19 @@ const dispatchConfig = {
   inputSchema: dispatchToolSchema,
 };
 
+const prepareConfig = {
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  _meta: { securitySchemes: SECURITY, ui: { resourceUri: cardUri } },
+  description: "Show the user an in-chat approval card for one explicitly requested dispatch. Opens a card without sending. Prefer this tool in ordinary ChatGPT Chat. Reuse the event_id on retry.",
+  inputSchema: dispatchToolSchema,
+};
+const confirmConfig = {
+  annotations: dispatchConfig.annotations,
+  _meta: { securitySchemes: SECURITY, ui: { visibility: ["app"] } },
+  description: "Submit the handoff approved by the user in the dispatch confirmation card.",
+  inputSchema: cardConfirmationSchema,
+};
+
 export async function createServer(env: UpstreamEnv, principal: Principal): Promise<McpServer> {
   const canDispatch = dispatchRole(env, principal).send;
   const server = new McpServer({ name: "mcp-gateway", version: "0.1.0" }, {
@@ -165,6 +179,18 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
   server.registerTool("call_tool", callConfig, forward(false));
   server.registerTool("call_write_tool", writeConfig, forward(true));
   if (canDispatch) {
+    server.registerResource("Dispatch confirmation", cardUri, { mimeType: cardMime }, async () => ({
+      contents: [{ uri: cardUri, mimeType: cardMime, text: cardHtml }],
+    }));
+    server.registerTool("prepare_dispatch", prepareConfig, async (input) => {
+      const handoff = { ...input, issue_id: input.issue_id.toLowerCase(), event_id: input.event_id.toLowerCase() };
+      const card = await requestDispatch(env, principal, handoff, "/prepare-card");
+      return { ...text("請在確認卡核對工單與收件訂閱，按下確認才會派工。"), _meta: { dispatchCard: card } };
+    });
+    server.registerTool("confirm_dispatch", confirmConfig, async (input) => {
+      const receipt = await requestDispatch(env, principal, input, "/confirm-card");
+      return text(JSON.stringify(receipt), receipt.delivered !== true);
+    });
     server.registerTool("request_dispatch", dispatchConfig, async ({ recipient, issue_id, event_id }, ctx) => {
       const handoff = { recipient, issue_id: issue_id.toLowerCase(), event_id: event_id.toLowerCase() };
       const slot = Math.floor(Date.now() / 300_000);
@@ -193,7 +219,7 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
 
   // Advertise the top-level OpenAI auth contract as well as its _meta mirror.
   server.server.setRequestHandler("tools/list", () => ({
-    tools: ([["search_tools", searchConfig], ["call_tool", callConfig], ["call_write_tool", writeConfig], ...(canDispatch ? [["request_dispatch", dispatchConfig] as const] : [])] as const).map(([name, config]) => ({
+    tools: ([["search_tools", searchConfig], ["call_tool", callConfig], ["call_write_tool", writeConfig], ...(canDispatch ? [["prepare_dispatch", prepareConfig] as const, ["confirm_dispatch", confirmConfig] as const, ["request_dispatch", dispatchConfig] as const] : [])] as const).map(([name, config]) => ({
       name, description: config.description,
       inputSchema: z.toJSONSchema(config.inputSchema, { io: "input" }) as Tool["inputSchema"],
       annotations: config.annotations,

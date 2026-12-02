@@ -102,7 +102,7 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
   };
   const call = client("personal", env);
   const listed = await call("tools/list");
-  assert.deepEqual(listed.result.tools.map((tool: any) => tool.name), ["search_tools", "call_tool", "call_write_tool", "request_dispatch"]);
+  assert.deepEqual(listed.result.tools.map((tool: any) => tool.name), ["search_tools", "call_tool", "call_write_tool", "prepare_dispatch", "confirm_dispatch", "request_dispatch"]);
   assert.equal(listed.result.tools.at(-1).annotations.destructiveHint, true);
   const refused = await call("tools/call", { name: "request_dispatch", arguments: {
     recipient: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID(), authorized: true,

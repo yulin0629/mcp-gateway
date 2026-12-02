@@ -45,6 +45,8 @@ export const dispatchToolSchema = z.strictObject({
   issue_id: z.uuid().describe("Linear issue UUID"),
   event_id: z.uuid().describe("Unique dispatch UUID; reuse it when retrying this handoff"),
 });
+export const cardConfirmationSchema = z.strictObject({ proof: z.uuid() });
+type CardConfirmation = z.infer<typeof cardConfirmationSchema>;
 type DispatchRequest = z.infer<typeof dispatchToolSchema>;
 
 // Pairing is owner-controlled. A separate receiving grant cannot publish another handoff. One grant set as
@@ -335,6 +337,8 @@ export class EventHub {
     const path = new URL(request.url).pathname;
     const body = await request.json() as Record<string, unknown>;
     if (path === "/subscribe") return Response.json(await this.subscribe(body as unknown as SubscribeInput));
+    if (path === "/prepare-card") return Response.json(await this.prepareCard(body as unknown as DispatchInput));
+    if (path === "/confirm-card") return Response.json(await this.confirmCard(body as unknown as CardConfirmation & Pick<DispatchInput, "sender" | "profile">));
     if (path === "/dispatch") return Response.json(await this.dispatch(body as unknown as DispatchInput));
     if (path === "/unsubscribe") {
       return Response.json({ removed: await this.storage.delete(`sub:${String(body.id)}`) });
@@ -426,6 +430,34 @@ export class EventHub {
     } };
   }
 
+  private async prepareCard(input: DispatchInput) {
+    const sub = await this.storage.get<Subscription>(`sub:${input.recipient}`);
+    if (!dispatchRole(this.env, { id: input.sender, profile: input.profile }).send ||
+        sub?.eventName !== DISPATCH_EVENT_NAME || sub.principal !== this.env.DISPATCH_RECEIVER_GRANT ||
+        sub.profile !== input.profile || sub.expires <= Date.now() || !await pairActive(this.env, input.profile)) {
+      return { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
+    }
+    const expires = Date.now() + 300_000;
+    const proof = crypto.randomUUID();
+    const key = `card:${await digest(proof)}`;
+    if ((await this.storage.list({ prefix: "card:" })).size >= MAX_DISPATCH_RECEIPTS) {
+      return { error: { code: INVALID_PARAMS, message: "Too many pending confirmations" } };
+    }
+    await this.storage.put(key, { ...input, receiver: sub.principal, expires });
+    await this.schedule(expires);
+    return { result: { recipient: input.recipient, issue_id: input.issue_id, event_id: input.event_id, expires, proof } };
+  }
+
+  private async confirmCard(input: CardConfirmation & Pick<DispatchInput, "sender" | "profile">) {
+    const key = `card:${await digest(input.proof)}`;
+    const card = await this.storage.get<DispatchInput & { expires: number; receiver: string }>(key);
+    if (!card || card.sender !== input.sender || card.profile !== input.profile ||
+        card.receiver !== this.env.DISPATCH_RECEIVER_GRANT || card.expires <= Date.now() || !await this.storage.delete(key)) {
+      return { error: { code: INVALID_PARAMS, message: "Dispatch confirmation unavailable or expired" } };
+    }
+    return this.dispatch(card);
+  }
+
   private async dispatchNow(input: DispatchInput): Promise<Record<string, unknown>> {
     const now = Date.now();
     const denied = { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
@@ -510,9 +542,11 @@ export class EventHub {
     for (const [key, verified] of await this.storage.list<{ expires: number }>({ prefix: "verified:" })) {
       if (verified.expires <= now) await this.storage.delete(key);
     }
-    for (const [key, dispatch] of await this.storage.list<DispatchRecord>({ prefix: "dispatch:" })) {
-      if (dispatch.expires <= now) await this.storage.delete(key);
-      else next = Math.min(next, dispatch.expires);
+    for (const prefix of ["dispatch:", "card:"]) {
+      for (const [key, record] of await this.storage.list<{ expires: number }>({ prefix })) {
+        if (record.expires <= now) await this.storage.delete(key);
+        else next = Math.min(next, record.expires);
+      }
     }
     for (const [key, sub] of await this.storage.list<Subscription>({ prefix: "sub:" })) {
       if (sub.expires <= Date.now()) { await this.storage.delete(key); continue; }
@@ -554,8 +588,8 @@ async function hub(env: HubEnv, path: string, body: unknown): Promise<Record<str
 
 // ---- MCP methods ------------------------------------------------------------------------------
 
-export async function requestDispatch(env: UpstreamEnv, principal: Principal, input: DispatchRequest): Promise<Record<string, unknown>> {
-  const answer = await hub(env as HubEnv, "/dispatch", { ...input, sender: principal.id, profile: principal.profile });
+export async function requestDispatch(env: UpstreamEnv, principal: Principal, input: DispatchRequest | CardConfirmation, path: "/dispatch" | "/prepare-card" | "/confirm-card" = "/dispatch"): Promise<Record<string, unknown>> {
+  const answer = await hub(env as HubEnv, path, { ...input, sender: principal.id, profile: principal.profile });
   if (answer.error) {
     const error = answer.error as { code: number; message: string; data?: unknown };
     throw new ProtocolError(error.code, error.message, error.data);
