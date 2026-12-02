@@ -9,7 +9,7 @@ for shell on the owner's machines (see below).
 ## What a client sees
 
 - **Tools.** Every connector sees `search_tools`, `call_tool` and `call_write_tool`. They expose new backends
-  without a client rescan. Only the paired sending grant also sees `request_dispatch`.
+  without a client rescan. Only the paired sending grant also sees the dispatch tools.
 - **Skills** (`io.modelcontextprotocol/skills`). Each backend's skill describes its live tools and usage notes.
 - **Events** (`io.modelcontextprotocol/events`). `tool_result.changed` watches the entire result of a read-only
   backend tool. Clients can poll with the result hash as a cursor or receive signed webhooks when the alarm finds
@@ -33,10 +33,10 @@ subscription. Every send still needs the in-chat confirmation, and the 256-recei
 events a day.
 
 Rescan the plugin and have the intended Dot subscribe to `dispatch.requested` with empty arguments.
-The receiver renews before `refreshBefore` (up to 24 hours). Save the subscription ID from that setup as the sender's destination. Use a trusted ChatGPT connector with MCP form elicitation. For an explicitly approved handoff, pass that destination as `recipient`, the Linear issue
+The receiver renews before `refreshBefore` (up to 24 hours). Save the subscription ID from that setup as the sender's destination. In ordinary ChatGPT Chat, use `prepare_dispatch` with the recipient, issue UUID and event UUID. Check those values in the card and click once within five minutes. Opening the card does not send an event. Its app-only `confirm_dispatch` call rechecks the route before delivery. With a connector that supports MCP form elicitation, use `request_dispatch` instead. Pass that destination as `recipient`, the Linear issue
 UUID as `issue_id`, a fresh UUID as `event_id`, then approve the matching in-chat form. The form response comes from the
 authenticated client. A decline or a client that cannot return the confirmation leaves the event unsent.
-Reuse the UUID on retry.
+After any `retryAfter` deadline, open and approve a new card or form with the same recipient, issue UUID and event UUID.
 The signed event carries the issue UUID. The Dot reads the issue through its own Linear grant.
 
 EventHub pushes immediately, checks both grants before each attempt, and retries transient failures up to
