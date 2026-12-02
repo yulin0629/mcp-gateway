@@ -264,6 +264,12 @@ test("connectors: listed with product, times and expiry; label and profile chang
   assert.equal((await f.api("set_connector", { grant: a.grant, label: "too late" })).status, 409);
   assert.equal((await f.api("revoke_connector", { grant: a.grant })).status, 200, "revoking twice is safe");
   assert.equal((await f.api("revoke_connector", { grant: "A".repeat(43) })).status, 404);
+
+  assert.equal((await f.value("restore_connector", { grant: a.grant }) as Json).revoked, false);
+  assert.equal((await f.verify(refreshed.access_token)).status, 200, "the tokens of a restored connector work again");
+  assert.equal((await f.api("restore_connector", { grant: a.grant })).status, 200, "restoring twice is safe");
+  assert.equal((await f.api("restore_connector", { grant: "A".repeat(43) })).status, 404);
+  assert.equal((await f.api("restore_connector", { grant: "short" })).status, 400);
 });
 
 test("the page's form and the script's JSON are one operation: same change, same refusal", async () => {

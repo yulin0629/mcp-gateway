@@ -491,7 +491,7 @@ export class OAuthState {
     return {
       origin: ISSUER,
       originTrial: this.env.WEBMCP_ORIGIN_TRIAL,
-      grants: { list: () => this.grants(), update: (id, change) => this.updateGrant(id, change), revoke: (id) => this.revokeGrant(id) },
+      grants: { list: () => this.grants(), update: (id, change) => this.updateGrant(id, change), revoke: (id) => this.revokeGrant(id), restore: (id) => this.restoreGrant(id) },
       flows: { listPending: () => this.pendingFlows(), approve: (id, profile) => this.decide(id, { profile }), deny: (id) => this.decide(id, { denied: true }) },
       registry: { list: () => this.servers(), put: (id, registration) => this.putServer(id, registration), remove: (id) => this.removeServer(id) },
       hub: {
@@ -557,6 +557,19 @@ export class OAuthState {
     });
     // Also on a grant that is already revoked, so a second revoke retries a removal that failed.
     return result.ok ? ok({ ...result.value, ...await this.dropSubscriptions(id) }) : result;
+  }
+
+  private async restoreGrant(id: GrantId): Promise<Result<GrantView>> {
+    return this.storage.transaction(async (store): Promise<Result<GrantView>> => {
+      const family = await store.get<Family>(`family:${id}`);
+      if (!live(family)) return fail("not_found", "grant: no such connector");
+      const client = await store.get<Client>(`client:${family.client}`);
+      const next: Family = { ...family, revoked: false };
+      // Still unusable with the flag cleared: an earlier OAUTH_GENERATION, or a profile its resource no longer carries.
+      if (this.grantView(id, next, client).revoked) return fail("conflict", "grant: the connector cannot be restored, it must connect again");
+      if (family.revoked) await store.put(`family:${id}`, next);
+      return ok(this.grantView(id, next, client));
+    });
   }
 
   // EventHub polls a subscription with the profile stored on it and never looks at the grant again, so the

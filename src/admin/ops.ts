@@ -84,6 +84,8 @@ export interface AdminContext {
     /** `subscriptionsRemoved`: the grant's webhook subscriptions deleted with the change, when EventHub answered. */
     update(id: GrantId, change: { label?: string; profile?: string }): Promise<Result<GrantView & { subscriptionsRemoved?: number }>>;
     revoke(id: GrantId): Promise<Result<{ revoked: GrantId; subscriptionsRemoved?: number }>>;
+    /** Undoes a revoke while the grant has not expired: its tokens work again. Its webhook subscriptions stay deleted. */
+    restore(id: GrantId): Promise<Result<GrantView>>;
   };
   flows: {
     listPending(): Promise<PendingFlowView[]>;
@@ -312,6 +314,13 @@ export const OPS: readonly AdminOp[] = [
     description: "Revoke one connector so that its chat product must connect and be approved again.",
     fields: [{ name: "grant", kind: "grant", required: true, label: "連接器", description: "The id of the connector, from list_connectors." }],
     run: (ctx, { grant }) => ctx.grants.revoke(grant),
+  }),
+  op({
+    name: "restore_connector", title: "還原已撤銷的連接器", section: "connectors", writes: true,
+    description: "Undo the revoke of one connector that has not expired, so the chat product's existing tokens work again without connecting anew. Only for a revoke made by mistake: a connector that was revoked because a refresh token was replayed may be in someone else's hands.",
+    // A text field: the list of choices behind a grant field offers only connectors that are not revoked.
+    fields: [{ name: "grant", kind: "text", max: 43, pattern: "[A-Za-z0-9_-]{43}", required: true, label: "連接器 id", hint: "已撤銷連接器的完整 id（list_connectors 的 id）。", description: "The id of the revoked connector, from list_connectors." }],
+    run: (ctx, { grant }) => ctx.grants.restore(grant as GrantId),
   }),
   op({
     name: "list_pending", title: "待核准的連接", section: "pending", writes: false, fields: [],
