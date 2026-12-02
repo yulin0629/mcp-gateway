@@ -317,9 +317,9 @@ export const OPS: readonly AdminOp[] = [
   }),
   op({
     name: "restore_connector", title: "還原已撤銷的連接器", section: "connectors", writes: true,
-    description: "Undo the revoke of one connector that has not expired, so the chat product's existing tokens work again without connecting anew. Only for a revoke made by mistake: a connector that was revoked because a refresh token was replayed may be in someone else's hands.",
+    description: "Undo the revoke of one connector that has not expired, so the chat product's existing tokens work again without connecting anew. Only for a revoke the owner made by mistake: a connector revoked because a refresh token was replayed, or by its own chat product, is refused.",
     // A text field: the list of choices behind a grant field offers only connectors that are not revoked.
-    fields: [{ name: "grant", kind: "text", max: 43, pattern: "[A-Za-z0-9_-]{43}", required: true, label: "連接器 id", hint: "已撤銷連接器的完整 id（list_connectors 的 id）。", description: "The id of the revoked connector, from list_connectors." }],
+    fields: [{ name: "grant", kind: "text", max: 43, pattern: "[A-Za-z0-9_\\-]{43}", required: true, label: "連接器 id", hint: "已撤銷連接器的完整 id（list_connectors 的 id）。", description: "The id of the revoked connector, from list_connectors." }],
     run: (ctx, { grant }) => ctx.grants.restore(grant as GrantId),
   }),
   op({
