@@ -126,7 +126,7 @@ function allowedRedirect(value: unknown): value is string {
     // Gemini: user-bound callbacks on Google's production, sandbox and test redirect hosts, /r/ and /a/.
     /^https:\/\/oauth-redirect(-sandbox|-test)?\.googleusercontent\.com\/[ra]\/[A-Za-z0-9_-]+$/.test(value);
 }
-// The chat product behind a grant, from its registered callback; agentmemory tags saved lessons with it.
+// The chat product behind a grant, from its registered callback; agentmemory records it on saved lessons and memories.
 export function clientTag(redirect: string | undefined): string | undefined {
   const host = redirect ? new URL(redirect).hostname : "";
   if (host === "claude.ai" || host === "claude.com") return "claude-web";

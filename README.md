@@ -113,7 +113,7 @@ gateway.
 
 A tool call through an OAuth grant carries the chat product behind it (`claude-web`, `chatgpt-web`, `grok-web`,
 `gemini-web`, from the callback the grant was issued through) in `X-AgentMemory-MCP-Client`; agentmemory adds it to the tags of a
-saved lesson, and the other backends ignore it.
+saved lesson and to the `origin.detail` of a saved memory, and the other backends ignore it.
 
 A backend must answer stateless MCP 2026-07-28 requests with Bearer authentication, and every tool must
 carry `annotations.readOnlyHint`. A tool without `readOnlyHint: true` counts as a write: `call_tool`
