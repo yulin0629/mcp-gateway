@@ -26,8 +26,8 @@ function backend(t: any, state: { text: string; calls: any[] }) {
 // Only tokens, no service bindings, so the gateway uses fetch for every backend.
 const ENV = { FXTWITTER_TOKEN: "fx-token", AZURE_BOARDS_TOKEN: "az-token" };
 
-function client(profile: string, env: Record<string, unknown> = ENV) {
-  const handler = createMcpHandler(() => createServer(env, { id: "p1", profile }), { legacy: "stateless" });
+function client(profile: string, env: Record<string, unknown> = ENV, principalId = "p1") {
+  const handler = createMcpHandler(() => createServer(env, { id: principalId, profile }), { legacy: "stateless" });
   let id = 0;
   return async (method: string, params: Record<string, unknown> = {}, legacy = false) => {
     const headers: Record<string, string> = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
@@ -109,6 +109,16 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
   } });
   assert.equal(refused.result.isError, true);
   assert.equal(calls.length, 0, "a caller-supplied authorization flag cannot dispatch");
+  for (const id of ["another", "unrelated"]) {
+    const restricted = client("personal", env, id);
+    const tools = (await restricted("tools/list")).result.tools.map((t: any) => t.name);
+    for (const name of ["prepare_dispatch", "confirm_dispatch"]) {
+      assert.ok(!tools.includes(name));
+      const reply = await restricted("tools/call", { name, arguments: {} });
+      assert.ok(reply.error || reply.result?.isError);
+    }
+  }
+  assert.equal(calls.length, 0);
 
 });
 

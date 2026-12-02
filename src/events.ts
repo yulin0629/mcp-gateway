@@ -440,7 +440,13 @@ export class EventHub {
     const expires = Date.now() + 300_000;
     const proof = crypto.randomUUID();
     const key = `card:${await digest(proof)}`;
-    if ((await this.storage.list({ prefix: "card:" })).size >= MAX_DISPATCH_RECEIPTS) {
+    const pending = await this.storage.list<{ expires: number }>({ prefix: "card:" });
+    if (pending.size >= MAX_DISPATCH_RECEIPTS) {
+      for (const [id, row] of pending) {
+        if (row.expires <= Date.now()) { await this.storage.delete(id); pending.delete(id); }
+      }
+    }
+    if (pending.size >= MAX_DISPATCH_RECEIPTS) {
       return { error: { code: INVALID_PARAMS, message: "Too many pending confirmations" } };
     }
     await this.storage.put(key, { ...input, receiver: sub.principal, expires });
@@ -588,6 +594,8 @@ async function hub(env: HubEnv, path: string, body: unknown): Promise<Record<str
 
 // ---- MCP methods ------------------------------------------------------------------------------
 
+export function requestDispatch(env: UpstreamEnv, principal: Principal, input: DispatchRequest, path?: "/dispatch" | "/prepare-card"): Promise<Record<string, unknown>>;
+export function requestDispatch(env: UpstreamEnv, principal: Principal, input: CardConfirmation, path: "/confirm-card"): Promise<Record<string, unknown>>;
 export async function requestDispatch(env: UpstreamEnv, principal: Principal, input: DispatchRequest | CardConfirmation, path: "/dispatch" | "/prepare-card" | "/confirm-card" = "/dispatch"): Promise<Record<string, unknown>> {
   const answer = await hub(env as HubEnv, path, { ...input, sender: principal.id, profile: principal.profile });
   if (answer.error) {

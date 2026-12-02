@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createMcpHandler } from "@modelcontextprotocol/server";
@@ -293,13 +294,41 @@ test("ordinary Chat can prepare a card without elicitation and confirm only the 
   const card = await tool("prepare_dispatch", args);
   const { proof } = card._meta.dispatchCard;
   assert.ok(proof);
-  assert.ok(!JSON.stringify(card.content).includes(proof));
+  const { _meta, ...modelVisible } = card;
+  assert.ok(!JSON.stringify(modelVisible).includes(proof));
+  const another = await tool("prepare_dispatch", { ...args, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
   const listed = await rpc("tools/list", "", {});
   const uri = listed.tools.find((t: any) => t.name === "prepare_dispatch")._meta.ui.resourceUri;
   assert.deepEqual(listed.tools.find((t: any) => t.name === "confirm_dispatch")._meta.ui.visibility, ["app"]);
   const ui = await rpc("resources/read", uri, { uri });
   assert.equal(ui.contents[0].mimeType, "text/html;profile=mcp-app");
-  assert.match(ui.contents[0].text, /確認送出/);
+  const nodes = { button: { disabled: true, onclick: () => {} }, '#details': {textContent: ''}, '#status': {textContent: ''} };
+  const sent: any[] = [];
+  let receive: (event: any) => void;
+  const parent = { postMessage: (message: any) => sent.push(message) };
+  const message = (data: any) => receive({source: parent, origin: 'https://chatgpt.com', data: { jsonrpc: '2.0', ...data }});
+  vm.runInNewContext(ui.contents[0].text.match(/<script>([\s\S]+?)<\/script>/)[1], {
+    window: { parent, addEventListener: (_: string, fn: typeof receive) => { receive = fn; } },
+    document: { querySelector: (selector: keyof typeof nodes) => nodes[selector] },
+    setTimeout: () => 0, clearTimeout: () => {}, Date,
+  });
+  assert.equal(sent[0].method, 'ui/initialize');
+  message({id: 1, result: {protocolVersion: sent[0].params.protocolVersion}});
+  assert.equal(sent[1].method, 'ui/notifications/initialized');
+  message({method: 'ui/notifications/tool-result', params: card});
+  for (const id of Object.values(args)) assert.ok(nodes['#details'].textContent.includes(id));
+  assert.equal(sent.length, 2);
+  nodes.button.onclick(); nodes.button.onclick();
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2].method, 'tools/call');
+  assert.equal(sent[2].params.name, 'confirm_dispatch');
+  assert.equal(sent[2].params.arguments.proof, proof);
+  message({id: sent[2].id, result: {structuredContent: {delivered: true}}});
+  assert.match(nodes['#status'].textContent, /已收到送達回覆/);
+  message({method: 'ui/notifications/tool-result', params: another});
+  assert.equal(nodes.button.disabled, false);
+  message({method: 'ui/notifications/tool-result', params: {}});
+  assert.equal(nodes.button.disabled, true);
   assert.equal((await tool("confirm_dispatch", { proof, issue_id: crypto.randomUUID() })).isError, true);
   assert.equal((await tool("confirm_dispatch", { proof: crypto.randomUUID() })).isError, true);
   assert.ok((await post("/confirm-card", { sender: "other", profile: "personal", proof })).error);
@@ -310,6 +339,9 @@ test("ordinary Chat can prepare a card without elicitation and confirm only the 
   assert.equal(deliveries().length, 1);
   assert.equal(deliveries()[0].body.eventId, args.event_id);
   assert.equal(deliveries()[0].body.data.issue_id, args.issue_id);
+  const clock = t.mock.method(Date, "now", () => another._meta.dispatchCard.expires + 1);
+  assert.equal((await tool("confirm_dispatch", { proof: another._meta.dispatchCard.proof })).isError, true);
+  clock.mock.restore();
   const fresh = await tool("prepare_dispatch", { ...args, event_id: crypto.randomUUID() });
   state.pairActive = false;
   assert.equal((await tool("confirm_dispatch", { proof: fresh._meta.dispatchCard.proof })).isError, true);

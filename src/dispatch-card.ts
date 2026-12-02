@@ -8,32 +8,57 @@ export const cardHtml = `<!doctype html><html lang="zh-Hant"><meta charset="utf-
 const button = document.querySelector('button');
 const details = document.querySelector('#details');
 const statusLine = document.querySelector('#status');
-let submitted = false;
-let displayed;
-function card() {
-  const meta = window.openai?.toolResponseMetadata;
-  return meta?.dispatchCard ?? meta?.mcp_tool_result?._meta?.dispatchCard ?? meta?.call_tool_result?._meta?.dispatchCard;
+let card;
+let sentProof;
+let callId = 1;
+let origin;
+let timer;
+let replyTimer;
+const version = '2026-01-26';
+function send(message) {
+  window.parent.postMessage({jsonrpc: '2.0', ...message}, origin && origin !== 'null' ? origin : '*');
 }
-function render() {
-  const data = card();
-  if (!data || submitted) return;
-  displayed = data;
-  details.textContent = 'Linear 工單　' + data.issue_id + '\\n收件訂閱　' + data.recipient + '\\n事件　' + data.event_id;
-  button.disabled = submitted || Date.now() >= data.expires;
-  if (!submitted && button.disabled) statusLine.textContent = '確認卡已過期，請在對話中重新開卡。';
+function render(next) {
+  clearTimeout(timer);
+  if (next?.proof !== card?.proof) statusLine.textContent = '';
+  card = next;
+  details.textContent = card ? 'Linear 工單　' + card.issue_id + '\\n收件訂閱　' + card.recipient + '\\n事件　' + card.event_id : '尚未取得派工資料。';
+  button.disabled = !card || card.proof === sentProof || Date.now() >= card.expires;
+  if (!card || card.proof === sentProof) return;
+  if (button.disabled) statusLine.textContent = '確認卡已過期，請重新開卡。';
+  else timer = setTimeout(() => render(card), card.expires - Date.now());
 }
-window.addEventListener('openai:set_globals', render);
-button.onclick = async () => {
-  const data = displayed;
-  if (!data || submitted) return;
-  submitted = true;
+window.addEventListener('message', event => {
+  const message = event.data;
+  if (event.source !== window.parent || message?.jsonrpc !== '2.0') return;
+  if (origin === undefined) {
+    if (message.id !== 1 || message.result?.protocolVersion !== version) return;
+    origin = event.origin;
+    send({method: 'ui/notifications/initialized', params: {}});
+    return;
+  }
+  if (event.origin !== origin) return;
+  if (message.method === 'ui/notifications/tool-result') render(message.params?._meta?.dispatchCard);
+  if (message.method === 'ui/notifications/tool-cancelled') render(undefined);
+  if (message.id !== callId || callId === 1 || !card || card.proof !== sentProof) return;
+  clearTimeout(replyTimer);
+  const receipt = message.result?.structuredContent;
+  statusLine.textContent = !message.result?.isError && receipt?.delivered === true ? 'Gateway 已收到送達回覆。' : '未確認送達。請沿用相同工單、收件訂閱及事件編號重新開卡。';
+});
+button.onclick = () => {
+  render(card);
+  if (button.disabled) return;
+  sentProof = card.proof;
   button.disabled = true;
   statusLine.textContent = '正在送出…';
-  try {
-    const result = await window.openai.callTool('confirm_dispatch', {proof: data.proof});
-    const receipt = JSON.parse(result.content[0].text);
-    statusLine.textContent = receipt.delivered === true ? 'Gateway 已收到送達回覆。' : '未確認送達，請回到對話查看結果。';
-  } catch { statusLine.textContent = '未確認送達。重試時請沿用同一個事件編號。'; }
+  const proof = sentProof;
+  clearTimeout(replyTimer);
+  replyTimer = setTimeout(() => {
+    if (card?.proof === proof) statusLine.textContent = '仍未收到回覆。請用相同事件編號查證送達狀態。';
+  }, 60000);
+  send({id: ++callId, method: 'tools/call', params: {name: 'confirm_dispatch', arguments: {proof: sentProof}}});
 };
-render();
+send({id: 1, method: 'ui/initialize', params: {
+  protocolVersion: version, appInfo: {name: 'dispatch-confirmation', version: '1.0.0'}, appCapabilities: {availableDisplayModes: ['inline']}
+}});
 </script></html>`;

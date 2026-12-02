@@ -36,7 +36,7 @@ Rescan the plugin and have the intended Dot subscribe to `dispatch.requested` wi
 The receiver renews before `refreshBefore` (up to 24 hours). Save the subscription ID from that setup as the sender's destination. In ordinary ChatGPT Chat, use `prepare_dispatch` with the recipient, issue UUID and event UUID. Check those values in the card and click once within five minutes. Opening the card does not send an event. Its app-only `confirm_dispatch` call rechecks the route before delivery. With a connector that supports MCP form elicitation, use `request_dispatch` instead. Pass that destination as `recipient`, the Linear issue
 UUID as `issue_id`, a fresh UUID as `event_id`, then approve the matching in-chat form. The form response comes from the
 authenticated client. A decline or a client that cannot return the confirmation leaves the event unsent.
-Reuse the UUID on retry.
+After any `retryAfter` deadline, open and approve a new card or form with the same recipient, issue UUID and event UUID.
 The signed event carries the issue UUID. The Dot reads the issue through its own Linear grant.
 
 EventHub pushes immediately, checks both grants before each attempt, and retries transient failures up to

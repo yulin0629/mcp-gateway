@@ -98,7 +98,7 @@ const dispatchConfig = {
 };
 
 const prepareConfig = {
-  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   _meta: { securitySchemes: SECURITY, ui: { resourceUri: cardUri } },
   description: "Show the user an in-chat approval card for one explicitly requested dispatch. Opens a card without sending. Prefer this tool in ordinary ChatGPT Chat. Reuse the event_id on retry.",
   inputSchema: dispatchToolSchema,
@@ -189,7 +189,7 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
     });
     server.registerTool("confirm_dispatch", confirmConfig, async (input) => {
       const receipt = await requestDispatch(env, principal, input, "/confirm-card");
-      return text(JSON.stringify(receipt), receipt.delivered !== true);
+      return { ...text(JSON.stringify(receipt), receipt.delivered !== true), structuredContent: receipt };
     });
     server.registerTool("request_dispatch", dispatchConfig, async ({ recipient, issue_id, event_id }, ctx) => {
       const handoff = { recipient, issue_id: issue_id.toLowerCase(), event_id: event_id.toLowerCase() };
