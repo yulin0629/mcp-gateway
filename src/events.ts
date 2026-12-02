@@ -443,7 +443,7 @@ export class EventHub {
     const pending = await this.storage.list<{ expires: number }>({ prefix: "card:" });
     if (pending.size >= MAX_DISPATCH_RECEIPTS) {
       for (const [id, row] of pending) {
-        if (row.expires <= Date.now()) { await this.storage.delete(id); pending.delete(id); }
+        if (row.expires <= Date.now()) { await this.storage.delete(id); pending.delete(id); if (pending.size < MAX_DISPATCH_RECEIPTS) break; }
       }
     }
     if (pending.size >= MAX_DISPATCH_RECEIPTS) {

@@ -9,9 +9,11 @@ const button = document.querySelector('button');
 const details = document.querySelector('#details');
 const statusLine = document.querySelector('#status');
 let card;
+const spent = new Set();
 let sentProof;
 let callId = 1;
 let origin;
+let canCall = false;
 let timer;
 let replyTimer;
 const version = '2026-01-26';
@@ -26,9 +28,11 @@ function render(next) {
   clearTimeout(timer);
   if (next?.proof !== card?.proof) statusLine.textContent = '';
   card = next;
+  if (!card || typeof card.proof !== 'string' || typeof card.recipient !== 'string' || typeof card.issue_id !== 'string' || typeof card.event_id !== 'string' || !Number.isFinite(card.expires)) { card = undefined; }
   details.textContent = card ? 'Linear 工單　' + card.issue_id + '\\n收件訂閱　' + card.recipient + '\\n事件　' + card.event_id : '尚未取得派工資料。';
-  button.disabled = !card || card.proof === sentProof || Date.now() >= card.expires;
-  if (!card || card.proof === sentProof) return;
+  button.disabled = !canCall || !card || spent.has(card.proof) || Date.now() >= card.expires;
+  if (!card || spent.has(card.proof)) return;
+  if (!canCall) { statusLine.textContent = '此對話不支援卡片呼叫工具。'; return; }
   if (button.disabled) statusLine.textContent = '確認卡已過期，請重新開卡。';
   else timer = setTimeout(() => render(card), card.expires - Date.now());
 }
@@ -43,13 +47,15 @@ window.addEventListener('message', event => {
       return;
     }
     origin = event.origin;
+    canCall = !!message.result?.hostCapabilities?.serverTools;
     send({method: 'ui/notifications/initialized', params: {}});
     return;
   }
   if (event.origin !== origin) return;
   if (message.method === 'ui/notifications/tool-result') render(message.params?._meta?.dispatchCard);
   if (message.method === 'ui/notifications/tool-cancelled') render(undefined);
-  if (message.id !== callId || callId === 1 || !card || card.proof !== sentProof) return;
+  if (message.method === 'ui/resource-teardown') { render(undefined); send({id: message.id, result: {}}); }
+  if (message.method || message.id !== callId || callId === 1 || !card || card.proof !== sentProof) return;
   clearTimeout(replyTimer);
   const receipt = message.result?.structuredContent;
   if (receipt?.retryAfter) {
@@ -62,6 +68,7 @@ button.onclick = () => {
   render(card);
   if (button.disabled) return;
   sentProof = card.proof;
+  spent.add(sentProof);
   button.disabled = true;
   statusLine.textContent = '正在送出…';
   const proof = sentProof;

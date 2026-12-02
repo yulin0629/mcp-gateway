@@ -315,7 +315,7 @@ test("ordinary Chat can prepare a card without elicitation and confirm only the 
     setTimeout: () => 0, clearTimeout: () => {}, Date,
   });
   assert.equal(sent[0].method, 'ui/initialize');
-  message({id: 1, result: {protocolVersion: sent[0].params.protocolVersion}});
+  message({id: 1, result: {protocolVersion: sent[0].params.protocolVersion, hostCapabilities: {serverTools: {}}}});
   assert.equal(sent[1].method, 'ui/notifications/initialized');
   message({method: 'ui/notifications/tool-result', params: card});
   for (const id of Object.values(args)) assert.ok(nodes['#details'].textContent.includes(id));
