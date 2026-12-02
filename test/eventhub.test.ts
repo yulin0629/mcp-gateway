@@ -307,7 +307,9 @@ test("ordinary Chat can prepare a card without elicitation and confirm only the 
   let receive: (event: any) => void;
   const parent = { postMessage: (message: any) => sent.push(message) };
   const message = (data: any) => receive({source: parent, origin: 'https://chatgpt.com', data: { jsonrpc: '2.0', ...data }});
-  vm.runInNewContext(ui.contents[0].text.match(/<script>([\s\S]+?)<\/script>/)[1], {
+  const [markup, script] = ui.contents[0].text.split("<script>");
+  assert.match(markup, /<button type="button" disabled>確認送出<\/button>/);
+  vm.runInNewContext(script.split("</script>")[0], {
     window: { parent, addEventListener: (_: string, fn: typeof receive) => { receive = fn; } },
     document: { querySelector: (selector: keyof typeof nodes) => nodes[selector] },
     setTimeout: () => 0, clearTimeout: () => {}, Date,
@@ -317,24 +319,28 @@ test("ordinary Chat can prepare a card without elicitation and confirm only the 
   assert.equal(sent[1].method, 'ui/notifications/initialized');
   message({method: 'ui/notifications/tool-result', params: card});
   for (const id of Object.values(args)) assert.ok(nodes['#details'].textContent.includes(id));
+  assert.equal(nodes.button.disabled, false);
   assert.equal(sent.length, 2);
   nodes.button.onclick(); nodes.button.onclick();
   assert.equal(sent.length, 3);
   assert.equal(sent[2].method, 'tools/call');
   assert.equal(sent[2].params.name, 'confirm_dispatch');
   assert.equal(sent[2].params.arguments.proof, proof);
-  message({id: sent[2].id, result: {structuredContent: {delivered: true}}});
-  assert.match(nodes['#status'].textContent, /已收到送達回覆/);
-  message({method: 'ui/notifications/tool-result', params: another});
-  assert.equal(nodes.button.disabled, false);
-  message({method: 'ui/notifications/tool-result', params: {}});
-  assert.equal(nodes.button.disabled, true);
   assert.equal((await tool("confirm_dispatch", { proof, issue_id: crypto.randomUUID() })).isError, true);
   assert.equal((await tool("confirm_dispatch", { proof: crypto.randomUUID() })).isError, true);
   assert.ok((await post("/confirm-card", { sender: "other", profile: "personal", proof })).error);
   const deliveries = () => state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME);
   assert.equal(deliveries().length, 0);
-  const results = await Promise.all([tool("confirm_dispatch", { proof }), tool("confirm_dispatch", { proof })]);
+  const clicked = sent[2].params;
+  const results = await Promise.all([tool(clicked.name, clicked.arguments), tool("confirm_dispatch", { proof })]);
+  const actualReceipt = results.find(result => result.structuredContent?.delivered);
+  assert.ok(actualReceipt);
+  message({id: sent[2].id, result: actualReceipt});
+  assert.match(nodes['#status'].textContent, /已收到送達回覆/);
+  message({method: 'ui/notifications/tool-result', params: another});
+  assert.equal(nodes.button.disabled, false);
+  message({method: 'ui/notifications/tool-result', params: {}});
+  assert.equal(nodes.button.disabled, true);
   assert.equal(results.filter(r => r.isError).length, 1);
   assert.equal(deliveries().length, 1);
   assert.equal(deliveries()[0].body.eventId, args.event_id);

@@ -114,7 +114,9 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
     const tools = (await restricted("tools/list")).result.tools.map((t: any) => t.name);
     for (const name of ["prepare_dispatch", "confirm_dispatch"]) {
       assert.ok(!tools.includes(name));
-      const reply = await restricted("tools/call", { name, arguments: {} });
+      const args = name === "confirm_dispatch" ? { proof: crypto.randomUUID() }
+        : { recipient: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+      const reply = await restricted("tools/call", { name, arguments: args });
       assert.ok(reply.error || reply.result?.isError);
     }
   }

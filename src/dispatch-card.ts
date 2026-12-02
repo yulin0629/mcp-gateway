@@ -15,10 +15,14 @@ let origin;
 let timer;
 let replyTimer;
 const version = '2026-01-26';
+const loadingTimer = setTimeout(() => {
+  if (!card) details.textContent = '尚未收到派工資料，請回到對話重新開卡。';
+}, 15000);
 function send(message) {
   window.parent.postMessage({jsonrpc: '2.0', ...message}, origin && origin !== 'null' ? origin : '*');
 }
 function render(next) {
+  clearTimeout(loadingTimer);
   clearTimeout(timer);
   if (next?.proof !== card?.proof) statusLine.textContent = '';
   card = next;
@@ -32,7 +36,12 @@ window.addEventListener('message', event => {
   const message = event.data;
   if (event.source !== window.parent || message?.jsonrpc !== '2.0') return;
   if (origin === undefined) {
-    if (message.id !== 1 || message.result?.protocolVersion !== version) return;
+    if (message.id !== 1) return;
+    if (message.result?.protocolVersion !== version) {
+      clearTimeout(loadingTimer);
+      details.textContent = '此對話無法開啟派工卡，請回到對話。';
+      return;
+    }
     origin = event.origin;
     send({method: 'ui/notifications/initialized', params: {}});
     return;
@@ -43,6 +52,10 @@ window.addEventListener('message', event => {
   if (message.id !== callId || callId === 1 || !card || card.proof !== sentProof) return;
   clearTimeout(replyTimer);
   const receipt = message.result?.structuredContent;
+  if (receipt?.retryAfter) {
+    statusLine.textContent = '請在 ' + receipt.retryAfter + ' 後，以相同工單、訂閱與事件編號重新開卡。';
+    return;
+  }
   statusLine.textContent = !message.result?.isError && receipt?.delivered === true ? 'Gateway 已收到送達回覆。' : '未確認送達。請沿用相同工單、收件訂閱及事件編號重新開卡。';
 });
 button.onclick = () => {
