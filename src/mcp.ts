@@ -161,6 +161,13 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
     if (!write && !readOnly(tool)) return text(`${id}.${name} changes data. Call it with call_write_tool.`, true);
     const requestId = crypto.randomUUID();
     const started = Date.now();
+    // Who called what, written before the backend is reached so a call whose client disconnects mid-way still
+    // leaves a record. Arguments and results are not logged; open_workspace adds its target so a worktree can be
+    // traced to a grant. The completion line repeats requestId with the outcome.
+    const who = { requestId, grant: principal.id, client: principal.client, label: principal.label,
+      profile: principal.profile, server: id, tool: name, write,
+      ...(name === "open_workspace" ? { path: str(args?.path), mode: str(args?.mode) } : {}) };
+    console.log(JSON.stringify({ event: "tool_call_start", ...who }));
     let status = "ok";
     let error: string | undefined;
     try {
@@ -169,17 +176,11 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
       return result;
     } catch (err) {
       status = "upstream_error";
-      error = err instanceof Error ? err.message.slice(0, 300) : "unknown";
+      error = err instanceof UpstreamError ? err.kind : "exception";
       if (err instanceof UpstreamError) return text(err.message, true);
       throw err;
     } finally {
-      // One line per forwarded call, kept by Workers Logs: the only record of which grant called which tool.
-      // Arguments and results are not logged; open_workspace adds its target so a worktree can be traced to a grant.
-      console.log(JSON.stringify({
-        event: "tool_call", requestId, grant: principal.id, client: principal.client, label: principal.label,
-        profile: principal.profile, server: id, tool: name, write, status, ms: Date.now() - started, error,
-        ...(name === "open_workspace" ? { path: str(args?.path), mode: str(args?.mode) } : {}),
-      }));
+      console.log(JSON.stringify({ event: "tool_call", ...who, status, ms: Date.now() - started, error }));
     }
   };
   server.registerTool("call_tool", callConfig, forward(false));

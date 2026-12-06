@@ -329,6 +329,28 @@ test("a tool call carries the grant's chat product to the backend, so agentmemor
   assert.deepEqual(grants, ["p1", "p2"]);
 });
 
+test("the call log names a backend error by category, never by its message", async (t) => {
+  resetListCache();
+  t.after(resetListCache);
+  t.mock.method(globalThis, "fetch", async (input: Request) => {
+    const body = await input.json() as any;
+    if (body.method === "tools/list") return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: TOOLS } });
+    return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32602, message: "bad argument secret-value" } });
+  });
+  const lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+  const handler = createMcpHandler(() => createServer(ENV, { id: "p1", profile: "all", client: "chatgpt-web" }), { legacy: "stateless" });
+  const response = await handler.fetch(new Request("https://gateway.test/mcp", { method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "call_tool" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "call_tool", arguments: { server: "fxtwitter", tool: "get_post", arguments: {} }, _meta: META } }) }));
+  await response.text();
+  const events = lines.map((line) => JSON.parse(line));
+  assert.deepEqual(events.map((e) => e.event), ["tool_call_start", "tool_call"]);
+  assert.equal(events[1].status, "upstream_error");
+  assert.equal(events[1].error, "rpc_error_-32602");
+  assert.ok(!lines.join("").includes("secret-value"));
+});
+
 test("a registered backend is listed for its profile and called with its own token", async (t) => {
   resetListCache();
   t.after(() => { setRegistered([]); resetListCache(); });
