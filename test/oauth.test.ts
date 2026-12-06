@@ -126,6 +126,18 @@ test("only OAuth access tokens authenticate; query and malformed credentials are
   assert.equal((await unconfigured.fetch(new Request(`${ISSUER}/oauth/register`, { method: "POST", body: JSON.stringify({ redirect_uris: [redirect] }) }))).status, 503);
 });
 
+test("a refused registration logs metadata strings only", async (t) => {
+  const f = setup();
+  const lines: string[] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => { lines.push(args.join(" ")); });
+  assert.equal((await f.register({ redirect_uris: { client_secret: "nested-secret" }, client_secret: "top-secret",
+    grant_types: [{ client_secret: "array-secret" }] })).response.status, 400);
+  assert.equal((await f.register({ redirect_uris: ["https://user:pw-secret@evil.test/cb?token=query-secret#frag-secret"] })).response.status, 400);
+  assert.equal(lines.length, 2);
+  assert.deepEqual(JSON.parse(lines[1].slice("oauth register refused ".length)).redirect_uris, ["https://evil.test/cb"]);
+  for (const line of lines) assert.ok(!/secret/.test(line), line);
+});
+
 test("registration validates callbacks, public client authentication and grants", async () => {
   const f = setup();
   for (const url of ["https://evil.test/callback", `${redirect}?next=evil`, `${redirect}#fragment`, "http://chatgpt.com/connector_platform_oauth_redirect", "https://chatgpt.com.evil.test/connector_platform_oauth_redirect",

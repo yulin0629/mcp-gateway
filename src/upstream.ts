@@ -16,7 +16,14 @@ export interface UpstreamTool {
 export type UpstreamEnv = Record<string, unknown>;
 type Fetcher = { fetch(input: Request): Promise<Response> };
 
-export class UpstreamError extends Error {}
+/** kind: a fixed category safe to log; the message may quote a backend's error text, which can echo arguments. */
+export class UpstreamError extends Error {
+  readonly kind: string;
+  constructor(message: string, kind = "unavailable") { super(message); this.kind = kind; }
+}
+
+/** Who a tools/call is for: sent to the backend so its own log can name the grant and match the gateway's line. */
+export interface Caller { client?: string; grant?: string; requestId?: string }
 
 function endpoint(env: UpstreamEnv, backend: Backend): string | undefined {
   const url = backend.urlEnv ? env[backend.urlEnv] : backend.url;
@@ -36,10 +43,10 @@ export function tokenConfigured(env: UpstreamEnv, backend: Backend): boolean {
 }
 
 let nextId = 0;
-export async function rpc(env: UpstreamEnv, backend: Backend, method: string, params: Record<string, unknown>, name?: string, timeoutMs = TIMEOUT_MS, client?: string): Promise<Record<string, unknown>> {
+export async function rpc(env: UpstreamEnv, backend: Backend, method: string, params: Record<string, unknown>, name?: string, timeoutMs = TIMEOUT_MS, caller?: Caller): Promise<Record<string, unknown>> {
   const bearer = token(env, backend);
   const url = endpoint(env, backend);
-  if (!bearer || !url) throw new UpstreamError(`${backend.id} is not configured on the gateway`);
+  if (!bearer || !url) throw new UpstreamError(`${backend.id} is not configured on the gateway`, "not_configured");
   const id = ++nextId;
   const headers: Record<string, string> = {
     Authorization: `Bearer ${bearer}`,
@@ -50,7 +57,9 @@ export async function rpc(env: UpstreamEnv, backend: Backend, method: string, pa
   };
   if (name) headers["Mcp-Name"] = name;
   // agentmemory records this on a lesson or memory saved over MCP; other backends ignore it.
-  if (client) headers["X-AgentMemory-MCP-Client"] = client;
+  if (caller?.client) headers["X-AgentMemory-MCP-Client"] = caller.client;
+  if (caller?.grant) headers["X-MCP-Gateway-Grant"] = caller.grant;
+  if (caller?.requestId) headers["X-MCP-Gateway-Request"] = caller.requestId;
   const binding = backend.binding ? env[backend.binding] as Fetcher | undefined : undefined;
   // A service binding delivers the request without a Host header, and the backends' MCP handler rejects
   // that with 403 (DNS rebinding protection), so name the host the URL already carries.
@@ -74,16 +83,16 @@ export async function rpc(env: UpstreamEnv, backend: Backend, method: string, pa
     text = await response.text();
   } catch (err) {
     if (method === "tools/call" && err instanceof Error && err.name === "TimeoutError") {
-      throw new UpstreamError(`${backend.id} did not answer within ${Math.round(timeoutMs / 1000)} s. The call may still be running there: check its effect before repeating it.`);
+      throw new UpstreamError(`${backend.id} did not answer within ${Math.round(timeoutMs / 1000)} s. The call may still be running there: check its effect before repeating it.`, "timeout");
     }
-    throw new UpstreamError(`${backend.id} request failed: ${err instanceof Error ? err.message : "fetch failed"}`);
+    throw new UpstreamError(`${backend.id} request failed: ${err instanceof Error ? err.message : "fetch failed"}`, "request_failed");
   }
-  if (!response.ok) throw new UpstreamError(`${backend.id} returned HTTP ${response.status}`);
+  if (!response.ok) throw new UpstreamError(`${backend.id} returned HTTP ${response.status}`, `http_${response.status}`);
   const message = parse(text, response.headers.get("Content-Type") ?? "");
-  if (!message) throw new UpstreamError(`${backend.id} returned a response the gateway could not read`);
+  if (!message) throw new UpstreamError(`${backend.id} returned a response the gateway could not read`, "unreadable");
   if (message.error) {
     const error = message.error as { message?: string; code?: number };
-    throw new UpstreamError(`${backend.id} error ${error.code ?? ""}: ${error.message ?? "unknown"}`);
+    throw new UpstreamError(`${backend.id} error ${error.code ?? ""}: ${error.message ?? "unknown"}`, `rpc_error_${typeof error.code === "number" ? error.code : "unknown"}`);
   }
   return (message.result ?? {}) as Record<string, unknown>;
 }
@@ -139,6 +148,6 @@ export async function listTools(env: UpstreamEnv, backend: Backend, fresh = fals
   return tools;
 }
 
-export function callTool(env: UpstreamEnv, backend: Backend, name: string, args: Record<string, unknown>, client?: string): Promise<Record<string, unknown>> {
-  return rpc(env, backend, "tools/call", { name, arguments: args }, name, backend.callTimeoutMs, client);
+export function callTool(env: UpstreamEnv, backend: Backend, name: string, args: Record<string, unknown>, caller?: Caller): Promise<Record<string, unknown>> {
+  return rpc(env, backend, "tools/call", { name, arguments: args }, name, backend.callTimeoutMs, caller);
 }

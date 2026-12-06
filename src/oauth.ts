@@ -175,7 +175,7 @@ export async function loadRegistered(env: AuthEnv): Promise<void> {
 /** Tests only: load the registry again on the next request. */
 export function resetRegistry(): void { registryLoaded = 0; setRegistered([]); }
 
-export interface Principal { id: string; profile: string; client?: string }
+export interface Principal { id: string; profile: string; client?: string; label?: string }
 export async function authenticate(request: Request, env: AuthEnv, resource = RESOURCE): Promise<Principal | null> {
   const match = /^Bearer\s+(\S+)$/i.exec(request.headers.get("Authorization")?.trim() ?? "");
   // Credentials in query strings are deliberately rejected. Every credential is an OAuth access token.
@@ -257,7 +257,7 @@ export class OAuthState {
       if (!valid) return new Response(null, { status: 401 });
       // Families issued before tags were stored fall back to the first registered callback.
       const client = family.tag ?? clientTag((await this.storage.get<Client>(`client:${family.client}`))?.redirects[0]);
-      return json({ id: token.family, profile: family.profile, client } satisfies Principal);
+      return json({ id: token.family, profile: family.profile, client, ...(family.label ? { label: family.label } : {}) } satisfies Principal);
     }
     if (path === "/internal/dispatch-access" && request.method === "POST") {
       const pair = await request.json() as { sender: string; receiver: string; profile: string };
@@ -310,8 +310,20 @@ export class OAuthState {
       (body.token_endpoint_auth_method !== undefined && body.token_endpoint_auth_method !== "none") ||
       (body.grant_types !== undefined && (!Array.isArray(body.grant_types) || !body.grant_types.every((g) => g === "authorization_code" || g === "refresh_token"))) ||
       (body.response_types !== undefined && (!Array.isArray(body.response_types) || body.response_types.length !== 1 || body.response_types[0] !== "code"))) {
-      // A registration request carries no secret; the log is how a new client's callback is found (wrangler tail).
-      console.warn("oauth register refused", JSON.stringify(body).slice(0, 2000));
+      // The log is how a new client's callback is found (Workers Logs keeps it). Only metadata fields are logged:
+      // a client may still send a client_secret or other values that must not be retained.
+      // Strings only, so a nested object under an allowed key cannot carry a secret into the log.
+      const text = (v: unknown) => typeof v === "string" ? v.slice(0, 300) : undefined;
+      const texts = (v: unknown) => Array.isArray(v) ? v.slice(0, 8).map(text) : text(v);
+      // A callback is identified by origin and path; userinfo, query and fragment may hold credentials.
+      const callback = (v: unknown) => {
+        if (typeof v !== "string") return undefined;
+        try { const u = new URL(v); return `${u.protocol}//${u.host}${u.pathname}`.slice(0, 300); } catch { return "<invalid url>"; }
+      };
+      console.warn("oauth register refused", JSON.stringify({
+        redirect_uris: Array.isArray(body.redirect_uris) ? body.redirect_uris.slice(0, 8).map(callback) : callback(body.redirect_uris), token_endpoint_auth_method: text(body.token_endpoint_auth_method),
+        grant_types: texts(body.grant_types), response_types: texts(body.response_types), client_name: text(body.client_name),
+      }));
       return error("invalid_client_metadata");
     }
     const id = random();
