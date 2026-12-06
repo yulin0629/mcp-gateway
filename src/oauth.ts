@@ -310,8 +310,11 @@ export class OAuthState {
       (body.token_endpoint_auth_method !== undefined && body.token_endpoint_auth_method !== "none") ||
       (body.grant_types !== undefined && (!Array.isArray(body.grant_types) || !body.grant_types.every((g) => g === "authorization_code" || g === "refresh_token"))) ||
       (body.response_types !== undefined && (!Array.isArray(body.response_types) || body.response_types.length !== 1 || body.response_types[0] !== "code"))) {
-      // A registration request carries no secret; the log is how a new client's callback is found (wrangler tail).
-      console.warn("oauth register refused", JSON.stringify(body).slice(0, 2000));
+      // The log is how a new client's callback is found (Workers Logs keeps it). Only metadata fields are logged:
+      // a client may still send a client_secret or other values that must not be retained.
+      const { redirect_uris, token_endpoint_auth_method, grant_types, response_types, client_name } = body;
+      console.warn("oauth register refused",
+        JSON.stringify({ redirect_uris, token_endpoint_auth_method, grant_types, response_types, client_name }).slice(0, 2000));
       return error("invalid_client_metadata");
     }
     const id = random();
