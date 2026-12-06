@@ -312,9 +312,13 @@ export class OAuthState {
       (body.response_types !== undefined && (!Array.isArray(body.response_types) || body.response_types.length !== 1 || body.response_types[0] !== "code"))) {
       // The log is how a new client's callback is found (Workers Logs keeps it). Only metadata fields are logged:
       // a client may still send a client_secret or other values that must not be retained.
-      const { redirect_uris, token_endpoint_auth_method, grant_types, response_types, client_name } = body;
-      console.warn("oauth register refused",
-        JSON.stringify({ redirect_uris, token_endpoint_auth_method, grant_types, response_types, client_name }).slice(0, 2000));
+      // Strings only, so a nested object under an allowed key cannot carry a secret into the log.
+      const text = (v: unknown) => typeof v === "string" ? v.slice(0, 300) : undefined;
+      const texts = (v: unknown) => Array.isArray(v) ? v.slice(0, 8).map(text) : text(v);
+      console.warn("oauth register refused", JSON.stringify({
+        redirect_uris: texts(body.redirect_uris), token_endpoint_auth_method: text(body.token_endpoint_auth_method),
+        grant_types: texts(body.grant_types), response_types: texts(body.response_types), client_name: text(body.client_name),
+      }));
       return error("invalid_client_metadata");
     }
     const id = random();
