@@ -134,7 +134,7 @@ test("a refused registration logs metadata strings only", async (t) => {
     grant_types: [{ client_secret: "array-secret" }] })).response.status, 400);
   assert.equal((await f.register({ redirect_uris: ["https://user:pw-secret@evil.test/cb?token=query-secret#frag-secret"] })).response.status, 400);
   assert.equal(lines.length, 2);
-  assert.ok(lines[1].includes("https://evil.test/cb"), lines[1]);
+  assert.deepEqual(JSON.parse(lines[1].slice("oauth register refused ".length)).redirect_uris, ["https://evil.test/cb"]);
   for (const line of lines) assert.ok(!/secret/.test(line), line);
 });
 
