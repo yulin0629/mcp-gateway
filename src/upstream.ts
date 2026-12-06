@@ -18,6 +18,9 @@ type Fetcher = { fetch(input: Request): Promise<Response> };
 
 export class UpstreamError extends Error {}
 
+/** Who a tools/call is for: sent to the backend so its own log can name the grant and match the gateway's line. */
+export interface Caller { client?: string; grant?: string; requestId?: string }
+
 function endpoint(env: UpstreamEnv, backend: Backend): string | undefined {
   const url = backend.urlEnv ? env[backend.urlEnv] : backend.url;
   return typeof url === "string" && url !== "" ? url : undefined;
@@ -36,7 +39,7 @@ export function tokenConfigured(env: UpstreamEnv, backend: Backend): boolean {
 }
 
 let nextId = 0;
-export async function rpc(env: UpstreamEnv, backend: Backend, method: string, params: Record<string, unknown>, name?: string, timeoutMs = TIMEOUT_MS, client?: string): Promise<Record<string, unknown>> {
+export async function rpc(env: UpstreamEnv, backend: Backend, method: string, params: Record<string, unknown>, name?: string, timeoutMs = TIMEOUT_MS, caller?: Caller): Promise<Record<string, unknown>> {
   const bearer = token(env, backend);
   const url = endpoint(env, backend);
   if (!bearer || !url) throw new UpstreamError(`${backend.id} is not configured on the gateway`);
@@ -50,7 +53,9 @@ export async function rpc(env: UpstreamEnv, backend: Backend, method: string, pa
   };
   if (name) headers["Mcp-Name"] = name;
   // agentmemory records this on a lesson or memory saved over MCP; other backends ignore it.
-  if (client) headers["X-AgentMemory-MCP-Client"] = client;
+  if (caller?.client) headers["X-AgentMemory-MCP-Client"] = caller.client;
+  if (caller?.grant) headers["X-MCP-Gateway-Grant"] = caller.grant;
+  if (caller?.requestId) headers["X-MCP-Gateway-Request"] = caller.requestId;
   const binding = backend.binding ? env[backend.binding] as Fetcher | undefined : undefined;
   // A service binding delivers the request without a Host header, and the backends' MCP handler rejects
   // that with 403 (DNS rebinding protection), so name the host the URL already carries.
@@ -139,6 +144,6 @@ export async function listTools(env: UpstreamEnv, backend: Backend, fresh = fals
   return tools;
 }
 
-export function callTool(env: UpstreamEnv, backend: Backend, name: string, args: Record<string, unknown>, client?: string): Promise<Record<string, unknown>> {
-  return rpc(env, backend, "tools/call", { name, arguments: args }, name, backend.callTimeoutMs, client);
+export function callTool(env: UpstreamEnv, backend: Backend, name: string, args: Record<string, unknown>, caller?: Caller): Promise<Record<string, unknown>> {
+  return rpc(env, backend, "tools/call", { name, arguments: args }, name, backend.callTimeoutMs, caller);
 }

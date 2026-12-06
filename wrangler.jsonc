@@ -4,6 +4,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-08-28",
   "compatibility_flags": ["nodejs_compat"],
+  // Keeps the one-line-per-tools/call log from src/mcp.ts (who called which backend tool).
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
   "durable_objects": {
     "bindings": [
       { "name": "OAUTH_STATE", "class_name": "OAuthState" },

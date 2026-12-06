@@ -175,7 +175,7 @@ export async function loadRegistered(env: AuthEnv): Promise<void> {
 /** Tests only: load the registry again on the next request. */
 export function resetRegistry(): void { registryLoaded = 0; setRegistered([]); }
 
-export interface Principal { id: string; profile: string; client?: string }
+export interface Principal { id: string; profile: string; client?: string; label?: string }
 export async function authenticate(request: Request, env: AuthEnv, resource = RESOURCE): Promise<Principal | null> {
   const match = /^Bearer\s+(\S+)$/i.exec(request.headers.get("Authorization")?.trim() ?? "");
   // Credentials in query strings are deliberately rejected. Every credential is an OAuth access token.
@@ -257,7 +257,7 @@ export class OAuthState {
       if (!valid) return new Response(null, { status: 401 });
       // Families issued before tags were stored fall back to the first registered callback.
       const client = family.tag ?? clientTag((await this.storage.get<Client>(`client:${family.client}`))?.redirects[0]);
-      return json({ id: token.family, profile: family.profile, client } satisfies Principal);
+      return json({ id: token.family, profile: family.profile, client, ...(family.label ? { label: family.label } : {}) } satisfies Principal);
     }
     if (path === "/internal/dispatch-access" && request.method === "POST") {
       const pair = await request.json() as { sender: string; receiver: string; profile: string };

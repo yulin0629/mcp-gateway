@@ -309,9 +309,13 @@ test("a tool call carries the grant's chat product to the backend, so agentmemor
   resetListCache();
   t.after(resetListCache);
   const seen: (string | null)[] = [];
+  const grants: (string | null)[] = [];
   t.mock.method(globalThis, "fetch", async (input: Request) => {
     const body = await input.json() as any;
-    if (body.method === "tools/call") seen.push(input.headers.get("X-AgentMemory-MCP-Client"));
+    if (body.method === "tools/call") {
+      seen.push(input.headers.get("X-AgentMemory-MCP-Client"));
+      grants.push(input.headers.get("X-MCP-Gateway-Grant"));
+    }
     return Response.json({ jsonrpc: "2.0", id: body.id, result: body.method === "tools/list" ? { tools: TOOLS } : { content: [{ type: "text", text: "ok" }] } });
   });
   for (const principal of [{ id: "p1", profile: "personal", client: "claude-web" }, { id: "p2", profile: "all" }]) {
@@ -322,6 +326,7 @@ test("a tool call carries the grant's chat product to the backend, so agentmemor
     await response.text();
   }
   assert.deepEqual(seen, ["claude-web", null]);
+  assert.deepEqual(grants, ["p1", "p2"]);
 });
 
 test("a registered backend is listed for its profile and called with its own token", async (t) => {

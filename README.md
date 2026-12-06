@@ -136,6 +136,15 @@ it. A subscription polls with the profile it was made with, so revoking a connec
 deletes that connector's subscriptions at once (`subscriptionsRemoved` in the JSON answer). A grant that ends another
 way leaves them until they expire.
 
+## Call log
+
+Every forwarded `call_tool`/`call_write_tool` writes one JSON line to Workers Logs (`observability` in
+`wrangler.jsonc`): `event: "tool_call"`, `requestId`, `grant` (the connector id in `list_connectors`), `client`, `label`,
+`profile`, `server`, `tool`, `write`, `status` (`ok`, `tool_error`, `upstream_error`), `ms`, and `error`. Arguments and
+results are not logged; `open_workspace` adds its `path` and `mode`. The backend receives `X-MCP-Gateway-Grant` and
+`X-MCP-Gateway-Request` with the same values, so its own log can be matched to the line. Workers Logs keeps lines for
+a few days only (plan-dependent); query them in the dashboard under Workers → mcp-gateway → Logs.
+
 Every action is one entry in `src/admin/ops.ts`. The page's forms, the JSON API and the WebMCP tools are generated
 from that table, and every `/admin` path passes one gate first (`src/admin/route.ts`): the owner's Access JWT, no
 other site's `Origin`, no cross-site fetch. The page works without JavaScript: each form posts and the page reloads.

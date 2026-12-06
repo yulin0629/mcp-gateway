@@ -96,6 +96,10 @@ const dispatchConfig = {
   inputSchema: dispatchToolSchema,
 };
 
+function str(value: unknown): string | undefined {
+  return typeof value === "string" ? value.slice(0, 200) : undefined;
+}
+
 export async function createServer(env: UpstreamEnv, principal: Principal): Promise<McpServer> {
   const canDispatch = dispatchRole(env, principal).send;
   const server = new McpServer({ name: "mcp-gateway", version: "0.1.0" }, {
@@ -155,11 +159,27 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
     const tool = entry.tools.find((t) => t.name === name);
     if (!tool) return text(`${id} has no tool "${name}". Tools: ${entry.tools.map((t) => t.name).join(", ")}`, true);
     if (!write && !readOnly(tool)) return text(`${id}.${name} changes data. Call it with call_write_tool.`, true);
+    const requestId = crypto.randomUUID();
+    const started = Date.now();
+    let status = "ok";
+    let error: string | undefined;
     try {
-      return await callTool(env, backend, name, args ?? {}, principal.client) as ToolResult;
+      const result = await callTool(env, backend, name, args ?? {}, { client: principal.client, grant: principal.id, requestId }) as ToolResult;
+      if (result.isError) status = "tool_error";
+      return result;
     } catch (err) {
+      status = "upstream_error";
+      error = err instanceof Error ? err.message.slice(0, 300) : "unknown";
       if (err instanceof UpstreamError) return text(err.message, true);
       throw err;
+    } finally {
+      // One line per forwarded call, kept by Workers Logs: the only record of which grant called which tool.
+      // Arguments and results are not logged; open_workspace adds its target so a worktree can be traced to a grant.
+      console.log(JSON.stringify({
+        event: "tool_call", requestId, grant: principal.id, client: principal.client, label: principal.label,
+        profile: principal.profile, server: id, tool: name, write, status, ms: Date.now() - started, error,
+        ...(name === "open_workspace" ? { path: str(args?.path), mode: str(args?.mode) } : {}),
+      }));
     }
   };
   server.registerTool("call_tool", callConfig, forward(false));
