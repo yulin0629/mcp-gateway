@@ -315,8 +315,13 @@ export class OAuthState {
       // Strings only, so a nested object under an allowed key cannot carry a secret into the log.
       const text = (v: unknown) => typeof v === "string" ? v.slice(0, 300) : undefined;
       const texts = (v: unknown) => Array.isArray(v) ? v.slice(0, 8).map(text) : text(v);
+      // A callback is identified by origin and path; userinfo, query and fragment may hold credentials.
+      const callback = (v: unknown) => {
+        if (typeof v !== "string") return undefined;
+        try { const u = new URL(v); return `${u.protocol}//${u.host}${u.pathname}`.slice(0, 300); } catch { return "<invalid url>"; }
+      };
       console.warn("oauth register refused", JSON.stringify({
-        redirect_uris: texts(body.redirect_uris), token_endpoint_auth_method: text(body.token_endpoint_auth_method),
+        redirect_uris: Array.isArray(body.redirect_uris) ? body.redirect_uris.slice(0, 8).map(callback) : callback(body.redirect_uris), token_endpoint_auth_method: text(body.token_endpoint_auth_method),
         grant_types: texts(body.grant_types), response_types: texts(body.response_types), client_name: text(body.client_name),
       }));
       return error("invalid_client_metadata");

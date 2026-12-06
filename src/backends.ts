@@ -14,6 +14,8 @@ export interface Backend {
   urlEnv?: string;
   /** Service binding name (same Cloudflare account); workers.dev to workers.dev fetches are blocked otherwise. */
   binding?: string;
+  /** A built-in DevSpace server: the call log records open_workspace's path and mode for it. */
+  devspace?: true;
   /** Worker secret holding the backend's Bearer token. A backend without its secret is reported as not configured. */
   tokenEnv?: string;
   /** The Bearer token itself, for a registered backend (kept in the OAuthState Durable Object). */
@@ -43,6 +45,7 @@ function devspace(id: string, machine: string, env: string): Backend {
     summary: `Read, edit and run shell commands in project folders on the owner's ${machine}.`,
     urlEnv: `${env}_URL`,
     tokenEnv: `${env}_TOKEN`,
+    devspace: true,
     profiles: ["machines"],
     notes: "Call open_workspace once per project folder and reuse its workspace_id. A workspace_id belongs to this machine only. "
       + "Follow what open_workspace returns: before working under a path it lists in available_agents_files, read that file; "

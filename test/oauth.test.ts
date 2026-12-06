@@ -132,8 +132,10 @@ test("a refused registration logs metadata strings only", async (t) => {
   t.mock.method(console, "warn", (...args: unknown[]) => { lines.push(args.join(" ")); });
   assert.equal((await f.register({ redirect_uris: { client_secret: "nested-secret" }, client_secret: "top-secret",
     grant_types: [{ client_secret: "array-secret" }] })).response.status, 400);
-  assert.equal(lines.length, 1);
-  assert.ok(!/secret/.test(lines[0].replace("refused", "")), lines[0]);
+  assert.equal((await f.register({ redirect_uris: ["https://user:pw-secret@evil.test/cb?token=query-secret#frag-secret"] })).response.status, 400);
+  assert.equal(lines.length, 2);
+  assert.ok(lines[1].includes("https://evil.test/cb"), lines[1]);
+  for (const line of lines) assert.ok(!/secret/.test(line), line);
 });
 
 test("registration validates callbacks, public client authentication and grants", async () => {

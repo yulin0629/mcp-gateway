@@ -166,14 +166,14 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
     // traced to a grant. The completion line repeats requestId with the outcome.
     const who = { requestId, grant: principal.id, client: principal.client, label: principal.label,
       profile: principal.profile, server: id, tool: name, write,
-      ...(name === "open_workspace" && id.startsWith("devspace-") ? { path: str(args?.path), mode: str(args?.mode) } : {}) };
+      ...(name === "open_workspace" && backend.devspace ? { path: str(args?.path), mode: str(args?.mode) } : {}) };
     console.log(JSON.stringify({ event: "tool_call_start", ...who }));
     let status = "ok";
     let error: string | undefined;
     try {
       const result = await callTool(env, backend, name, args ?? {}, { client: principal.client, grant: principal.id, requestId }) as ToolResult;
       if (result.isError) status = "tool_error";
-      else if (!Array.isArray(result.content)) status = "malformed";
+      else if (!Array.isArray(result.content)) { status = "upstream_error"; error = "malformed"; }
       return result;
     } catch (err) {
       status = "upstream_error";
