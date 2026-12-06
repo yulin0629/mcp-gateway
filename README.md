@@ -142,9 +142,10 @@ Every forwarded `call_tool`/`call_write_tool` writes two JSON lines to Workers L
 `wrangler.jsonc`). `event: "tool_call_start"` is written before the backend is called, so a call whose client
 disconnects still leaves a record: `requestId`, `grant` (the connector id in `list_connectors`), `client`, `label`,
 `profile`, `server`, `tool`, `write`. `event: "tool_call"` repeats them with `status` (`ok`, `tool_error`,
-`upstream_error`), `ms`, and for an upstream error a fixed `error` category (`timeout`, `http_502`, `rpc_error_-32602`,
-...), never the backend's message, which can quote arguments. Arguments and results are not logged; `open_workspace`
-adds its `path` and `mode`. The backend receives `X-MCP-Gateway-Grant` and
+`upstream_error`, `malformed` when the reply has no `content`), `ms`, and for an upstream error a fixed `error` category (`timeout`, `http_502`, `rpc_error_-32602`,
+...), never the backend's message, which can quote arguments. Arguments and results are not logged; DevSpace's
+`open_workspace` (a `devspace-*` server) adds its `path` and `mode`. Invocation logs are off, so request URLs (OAuth
+query parameters included) are not kept. The backend receives `X-MCP-Gateway-Grant` and
 `X-MCP-Gateway-Request` with the same values, so its own log can be matched to the line. Workers Logs keeps lines for
 a few days only (plan-dependent); query them in the dashboard under Workers → mcp-gateway → Logs.
 

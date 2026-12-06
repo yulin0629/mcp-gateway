@@ -4,8 +4,9 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-08-28",
   "compatibility_flags": ["nodejs_compat"],
-  // Keeps the one-line-per-tools/call log from src/mcp.ts (who called which backend tool).
-  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  // Keeps the tools/call log lines from src/mcp.ts (who called which backend tool). Invocation logs are off:
+  // they would also keep every request URL, including OAuth query parameters.
+  "observability": { "enabled": true, "head_sampling_rate": 1, "logs": { "invocation_logs": false } },
   "durable_objects": {
     "bindings": [
       { "name": "OAUTH_STATE", "class_name": "OAuthState" },
