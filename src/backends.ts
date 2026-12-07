@@ -20,6 +20,8 @@ export interface Backend {
   tokenEnv?: string;
   /** The Bearer token itself, for a registered backend (kept in the OAuthState Durable Object). */
   token?: string;
+  /** Answered inside the gateway (src/worklog.ts): there is no server to call, so it needs no url or token. */
+  local?: true;
   /** Profiles that may reach this backend. The "all" profile reaches every backend. */
   profiles: string[];
   /** Extra guidance written into the backend's skill. */
@@ -131,6 +133,16 @@ export const BACKENDS: Backend[] = [
     // Company project data: only grants approved with the work or all profile reach it.
     profiles: ["work"],
     notes: "AssignedTo takes the Entra unique name, not the company mail address. Call list_iterations to get iteration paths in the form WIQL accepts.",
+  },
+  {
+    id: "worklog",
+    title: "Work Log",
+    summary: "Report what this conversation did to the owner's agent board: one short report when work is done or starts waiting for the owner.",
+    local: true,
+    // Every grant may report, whatever else it reaches.
+    profiles: ["personal", "work", "machines"],
+    notes: "Use the same conversation text in every report from one conversation: the board keeps one card per conversation text.",
+    watchable: false,
   },
 ];
 
