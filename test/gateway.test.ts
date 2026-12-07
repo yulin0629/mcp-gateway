@@ -417,8 +417,11 @@ test("worklog: a report is answered by the gateway itself and written to the cal
   assert.equal(state.calls.length, 0, "no backend is called for a report");
 
   for (const bad of [{ ...report, status: "finished" }, { ...report, summary: "" }, { ...report, conversation: "x".repeat(121) },
-    { ...report, trigger: "cron" }, { ...report, url: "http://example.com/c/1" }]) {
+    { ...report, trigger: "cron" }, { ...report, triger: "scheduled" }, { ...report, url: "http://example.com/c/1" },
+    { ...report, url: "https://user:secret@example.com/c/1" }]) {
     assert.equal((await call("call_write_tool", { server: "worklog", tool: "report_work", arguments: bad })).isError, true, JSON.stringify(bad));
   }
   assert.equal(lines.filter((l) => l.event === "tool_call_report").length, 1, "a refused report leaves no report line");
+  // The schema's limit counts characters, not UTF-16 units: 120 emoji are a valid title.
+  assert.equal((await call("call_write_tool", { server: "worklog", tool: "report_work", arguments: { ...report, conversation: "🙂".repeat(120) } })).isError, undefined);
 });

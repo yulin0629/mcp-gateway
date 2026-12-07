@@ -5,6 +5,9 @@ import type { Caller, UpstreamTool } from "./upstream.ts";
 const STATUS = ["working", "waiting", "done"];
 const TRIGGER = ["self", "scheduled", "asked"];
 const LIMITS = { conversation: 120, summary: 2000, url: 500 };
+const KEYS = ["conversation", "summary", "status", "trigger", "url"];
+// JSON Schema's maxLength counts code points, not UTF-16 units.
+const size = (value: string) => [...value].length;
 
 export const WORKLOG_TOOLS: UpstreamTool[] = [{
   name: "report_work",
@@ -27,9 +30,12 @@ const refuse = (text: string): Result => ({ content: [{ type: "text", text }], i
 
 export function reportWork(name: string, args: Record<string, unknown>, caller?: Caller): Result {
   if (name !== "report_work") return refuse(`worklog has no tool "${name}"`);
+  // A misspelled key must not pass as a report with that field left out.
+  const unknown = Object.keys(args).filter((key) => !KEYS.includes(key));
+  if (unknown.length) return refuse(`unknown argument: ${unknown.slice(0, 5).join(", ").slice(0, 200)}. Arguments: ${KEYS.join(", ")}`);
   const line = (key: "conversation" | "summary") => {
     const value = typeof args[key] === "string" ? (args[key] as string).trim() : "";
-    return value && value.length <= LIMITS[key] ? value : undefined;
+    return value && size(value) <= LIMITS[key] ? value : undefined;
   };
   const conversation = line("conversation");
   const summary = line("summary");
@@ -39,11 +45,14 @@ export function reportWork(name: string, args: Record<string, unknown>, caller?:
   if (typeof trigger !== "string" || !TRIGGER.includes(trigger)) return refuse(`trigger: one of ${TRIGGER.join(", ")}`);
   let url: string | undefined;
   if (args.url !== undefined && args.url !== "") {
-    try { url = typeof args.url === "string" && args.url.length <= LIMITS.url ? new URL(args.url).href : undefined; } catch { /* refused below */ }
-    if (!url?.startsWith("https://")) return refuse("url: an https link, or leave it out");
+    let parsed: URL | undefined;
+    try { parsed = typeof args.url === "string" && size(args.url) <= LIMITS.url ? new URL(args.url) : undefined; } catch { /* refused below */ }
+    // The link is logged, so it must not carry a login.
+    if (!parsed || parsed.protocol !== "https:" || parsed.username || parsed.password) return refuse("url: an https link without credentials, or leave it out");
+    url = parsed.href;
   }
   // The one call whose arguments are logged: the report is the record.
   console.log(JSON.stringify({ event: "tool_call_report", requestId: caller?.requestId, grant: caller?.grant, client: caller?.client,
     conversation, summary, status: args.status, trigger, url }));
-  return { content: [{ type: "text", text: "Recorded on the owner's board." }] };
+  return { content: [{ type: "text", text: "Report written to the gateway's call log, where the owner's board reads it." }] };
 }

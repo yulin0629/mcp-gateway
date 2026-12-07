@@ -140,7 +140,7 @@ export const BACKENDS: Backend[] = [
     summary: "Report what this conversation did to the owner's agent board: one short report when work is done or starts waiting for the owner.",
     local: true,
     // Every grant may report, whatever else it reaches.
-    profiles: ["personal", "work", "machines"],
+    profiles: PROFILES.filter((profile) => profile !== "all"),
     notes: "Use the same conversation text in every report from one conversation: the board keeps one card per conversation text.",
     watchable: false,
   },
