@@ -1,5 +1,6 @@
 // Stateless MCP 2026-07-28 client for the backends: one POST per request, no session.
 import type { Backend } from "./backends.ts";
+import { WORKLOG_TOOLS, reportWork } from "./worklog.ts";
 
 const VERSION = "2026-07-28";
 const TIMEOUT_MS = 25_000;
@@ -36,10 +37,10 @@ function token(env: UpstreamEnv, backend: Backend): string | undefined {
 }
 
 export function configured(env: UpstreamEnv, backend: Backend): boolean {
-  return token(env, backend) !== undefined && endpoint(env, backend) !== undefined;
+  return backend.local === true || (token(env, backend) !== undefined && endpoint(env, backend) !== undefined);
 }
 export function tokenConfigured(env: UpstreamEnv, backend: Backend): boolean {
-  return token(env, backend) !== undefined;
+  return backend.local === true || token(env, backend) !== undefined;
 }
 
 let nextId = 0;
@@ -122,6 +123,7 @@ export function resetListCache(): void { lists.clear(); }
 
 /** fresh: ask the backend now and replace the cached entry (the dashboard's connection test). */
 export async function listTools(env: UpstreamEnv, backend: Backend, fresh = false): Promise<UpstreamTool[]> {
+  if (backend.local) return WORKLOG_TOOLS;
   const cached = fresh ? undefined : lists.get(backend.id);
   if (cached && cached.expires > Date.now() && cached.url === backend.url && cached.token === backend.token) {
     if (cached.tools) return cached.tools;
@@ -149,5 +151,6 @@ export async function listTools(env: UpstreamEnv, backend: Backend, fresh = fals
 }
 
 export function callTool(env: UpstreamEnv, backend: Backend, name: string, args: Record<string, unknown>, caller?: Caller): Promise<Record<string, unknown>> {
+  if (backend.local) return Promise.resolve(reportWork(name, args, caller));
   return rpc(env, backend, "tools/call", { name, arguments: args }, name, backend.callTimeoutMs, caller);
 }

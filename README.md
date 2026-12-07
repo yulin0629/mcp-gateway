@@ -62,6 +62,10 @@ delete its dispatch subscriptions from the admin dashboard. Existing tool watche
 
 The profile is chosen when an authorization is approved and stays with that grant.
 
+`worklog` is in every profile and has no server behind it: the gateway answers it (`src/worklog.ts`). Its one tool,
+`report_work` (a write), takes a conversation title, a summary, a status (`working`, `waiting`, `done`) and optionally
+what triggered the report and a link. The report is written to the call log and nowhere else.
+
 The four `devspace-*` backends are DevSpace on the owner's machines. They run shell commands with the
 owner's permissions, so a `machines` or `all` grant can run commands on all four machines. One connector per account is enough: approve it as `all`. The `all` connector also reads
 untrusted web text (Reddit, X, Threads, Facebook, Discord), so what stands between that text and a shell
@@ -143,8 +147,10 @@ Every forwarded `call_tool`/`call_write_tool` writes two JSON lines to Workers L
 disconnects still leaves a record: `requestId`, `grant` (the connector id in `list_connectors`), `client`, `label`,
 `profile`, `server`, `tool`, `write`. `event: "tool_call"` repeats them with `status` (`ok`, `tool_error`,
 `upstream_error`), `ms`, and for an upstream error a fixed `error` category (`timeout`, `http_502`, `rpc_error_-32602`,
-`malformed` for a reply without `content`, ...), never the backend's message, which can quote arguments. Arguments and results are not logged; DevSpace's
-`open_workspace` (built-in DevSpace servers only) adds its `path` and `mode`. Invocation logs are off, so request URLs (OAuth
+`malformed` for a reply without `content`, ...), never the backend's message, which can quote arguments. Arguments and results are not logged, with two exceptions: DevSpace's
+`open_workspace` (built-in DevSpace servers only) adds its `path` and `mode`, and an accepted `worklog` `report_work`
+writes a third line, `event: "tool_call_report"`, with `requestId`, `grant`, `client` and the report itself
+(`conversation`, `summary`, `status`, `trigger`, `url`): the owner's agent board reads these lines. Invocation logs are off, so request URLs (OAuth
 query parameters included) are not kept. The backend receives `X-MCP-Gateway-Grant` and
 `X-MCP-Gateway-Request` with the same values, so its own log can be matched to the line. Workers Logs keeps lines for
 a few days only (plan-dependent); query them in the dashboard under Workers → mcp-gateway → Logs.
