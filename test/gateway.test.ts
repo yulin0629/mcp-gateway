@@ -424,4 +424,7 @@ test("worklog: a report is answered by the gateway itself and written to the cal
   assert.equal(lines.filter((l) => l.event === "tool_call_report").length, 1, "a refused report leaves no report line");
   // The schema's limit counts characters, not UTF-16 units: 120 emoji are a valid title.
   assert.equal((await call("call_write_tool", { server: "worklog", tool: "report_work", arguments: { ...report, conversation: "🙂".repeat(120) } })).isError, undefined);
+  // A link is logged without its query and fragment: either can carry a token.
+  await call("call_write_tool", { server: "worklog", tool: "report_work", arguments: { ...report, url: "https://chatgpt.com/c/abc?access_token=secret#frag" } });
+  assert.equal(lines.filter((l) => l.event === "tool_call_report").at(-1).url, "https://chatgpt.com/c/abc");
 });

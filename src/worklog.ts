@@ -19,7 +19,7 @@ export const WORKLOG_TOOLS: UpstreamTool[] = [{
       summary: { type: "string", minLength: 1, maxLength: LIMITS.summary, description: "What was asked, what was done and the result, what is still open. Plain text in the owner's language; no secrets." },
       status: { type: "string", enum: STATUS, description: "working: more steps will follow. waiting: the owner must answer or do something. done: nothing is left." },
       trigger: { type: "string", enum: TRIGGER, description: "Why this report is sent. self: on your own, after the work (the default). scheduled: by a scheduled task. asked: because a message asked for a report." },
-      url: { type: "string", maxLength: LIMITS.url, description: "An https link that opens this conversation, when you know one." },
+      url: { type: "string", maxLength: LIMITS.url, description: "An https link that opens this conversation, when you know one. Only its host and path are kept." },
     },
   },
   annotations: { readOnlyHint: false, destructiveHint: false },
@@ -49,7 +49,8 @@ export function reportWork(name: string, args: Record<string, unknown>, caller?:
     try { parsed = typeof args.url === "string" && size(args.url) <= LIMITS.url ? new URL(args.url) : undefined; } catch { /* refused below */ }
     // The link is logged, so it must not carry a login.
     if (!parsed || parsed.protocol !== "https:" || parsed.username || parsed.password) return refuse("url: an https link without credentials, or leave it out");
-    url = parsed.href;
+    // A query or a fragment can carry a token too, and a link to a conversation needs neither.
+    url = parsed.origin + parsed.pathname;
   }
   // The one call whose arguments are logged: the report is the record.
   console.log(JSON.stringify({ event: "tool_call_report", requestId: caller?.requestId, grant: caller?.grant, client: caller?.client,
