@@ -642,37 +642,10 @@ test("EventHub out of reach shows its section as unavailable, not as empty, and 
   }
 });
 
-
-test("an owner may follow a dispatch link but only submit from the approval page", async () => {
+test("retired dispatch page and script are unavailable even to the owner", async () => {
   const f = setup();
-  const path = "/admin/dispatch?ticket=" + crypto.randomUUID();
-  const navigation = { ...OWNER, "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate" };
-  const enrolling = setup({ DISPATCH_PASSKEY: "pending" });
-  const enrollment = await enrolling.send("/admin/dispatch", { headers: navigation });
-  assert.equal(enrollment.status, 200);
-  assert.match(await enrollment.text(), /建立通行密鑰/);
-  assert.match(enrollment.headers.get("Content-Security-Policy")!, /frame-ancestors 'none'/);
-  assert.equal((await f.send(path, { headers: navigation })).status, 410);
-  assert.equal((await f.send(path, { headers: SERVICE })).status, 403);
-  const receipt = { delivered: true, eventId: crypto.randomUUID() };
-  const ticket = new URL(ISSUER + path).searchParams.get("ticket");
-  const assertion = { id: "owner-assertion" };
-  const submitted: unknown[] = [];
-  const accepted = setup({ EVENT_HUB: { idFromName: () => "events", get: () => ({
-    fetch: async (url: string, init: RequestInit) => {
-      submitted.push({ path: new URL(url).pathname, body: JSON.parse(String(init.body)) });
-      return Response.json({ result: receipt });
-    },
-  }) } });
-  for (const caller of [{}, SERVICE]) {
-    const headers = { ...caller, Origin: ISSUER, "Content-Type": "application/json" };
-    assert.equal((await accepted.send(path, { method: "POST", headers, body: JSON.stringify(assertion) })).status, 403);
+  for (const path of ["/admin/dispatch", "/admin/dispatch.js", "/admin/dispatch?ticket=" + crypto.randomUUID()]) {
+    assert.equal((await f.send(path, { headers: OWNER })).status, 404);
   }
-  for (const origin of ["https://other.test", "null", undefined, ISSUER]) {
-    const headers = { ...OWNER, "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) };
-    const response = await accepted.send(path, { method: "POST", headers, body: JSON.stringify(assertion) });
-    assert.equal(response.status, origin === ISSUER ? 200 : 403);
-    if (origin === ISSUER) assert.deepEqual(await response.json(), receipt);
-  }
-  assert.deepEqual(submitted, [{ path: "/confirm-card", body: { ticket, assertion } }]);
+  assert.equal((await f.send("/admin/dispatch", { method: "POST", headers: { ...OWNER, Origin: ISSUER } })).status, 404);
 });

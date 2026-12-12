@@ -2,7 +2,7 @@
 //
 // The gateway exposes the existing tool_result.changed watcher and a small, explicit dispatch.requested
 // source. Dispatch delivers to one subscribed callback and returns its HTTP acknowledgement.
-import { server as webauthn } from "@passwordless-id/webauthn";
+
 import { ProtocolError } from "@modelcontextprotocol/server";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -45,11 +45,6 @@ export const dispatchToolSchema = z.strictObject({
   recipient: z.string().regex(/^sub_[A-Za-z0-9_-]{24}$/).describe("Verified subscription ID of the intended recipient"),
   issue_id: z.uuid().describe("Linear issue UUID"),
   event_id: z.uuid().describe("Unique dispatch UUID; reuse it when retrying this handoff"),
-});
-const encoded = z.string().regex(/^[a-zA-Z0-9_-]+$/);
-const signedApproval = z.object({
-  id: encoded, rawId: encoded, type: z.literal("public-key"), clientExtensionResults: z.object({}),
-  response: z.object({ clientDataJSON: encoded, authenticatorData: encoded, signature: encoded }),
 });
 type DispatchRequest = z.infer<typeof dispatchToolSchema>;
 
@@ -309,8 +304,6 @@ interface DispatchInput extends DispatchRequest {
 interface Approval extends DispatchInput {
   receiver: string;
   expires: number;
-  challenge: string;
-  credential: string;
   receipt: string;
 }
 
@@ -360,16 +353,15 @@ export class EventHub {
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
     const body = await request.json() as Record<string, unknown>;
-    if (path === "/subscribe" || path === "/prepare-card") {
+    if (path === "/subscribe" || path === "/prepare-form") {
       const queue = path === "/subscribe" ? "subscriptionQueue" : "approvalQueue";
       const run = this[queue].then(() => path === "/subscribe"
         ? this.subscribeNow(body as unknown as SubscribeInput)
-        : this.prepareCard(body as unknown as DispatchInput));
+        : this.prepareForm(body as unknown as DispatchInput));
       this[queue] = run.catch(() => undefined);
       return Response.json(await run);
     }
-    if (path === "/view-card" || path === "/confirm-card") return Response.json(await this.card(body, path === "/confirm-card"));
-    if (path === "/dispatch" && this.env.DISPATCH_PASSKEY === undefined) {
+    if (path === "/dispatch") {
       return Response.json(await this.confirmForm(body as unknown as DispatchInput, body.ticket));
     }
     if (path === "/unsubscribe") {
@@ -468,15 +460,11 @@ export class EventHub {
         sub.profile === input.profile && sub.expires > Date.now()) return sub;
   }
 
-  private async prepareCard(input: DispatchInput) {
-    // Empty credentials identify native forms only when this deployment has no pin.
-    const { DISPATCH_PASSKEY: pin = "" } = this.env;
+  private async prepareForm(input: DispatchInput) {
     const sub = await this.activeRoute(input);
-    if (!sub || typeof pin !== "string" || (this.env.DISPATCH_PASSKEY !== undefined && !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(pin))) {
-      return { error: { code: INVALID_PARAMS, message: "Dispatch route or passkey is unavailable" } };
-    }
+    if (!sub) return { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
     const key = await receiptKey(input);
-    const pending = await this.storage.list<Approval>({ prefix: "card:" });
+    const pending = await this.storage.list<Approval>({ prefix: "form:" });
     const stored = await this.storage.get<DispatchRecord>(key);
     if (stored && (stored.issueId !== input.issue_id || stored.recipient !== input.recipient || stored.expires <= Date.now())) {
       return { error: { code: INVALID_PARAMS, message: "Dispatch ID unavailable" } };
@@ -497,7 +485,7 @@ export class EventHub {
       return { result: { eventId: input.event_id, status: "sending" } };
     }
     for (const [key, card] of pending) {
-      if (card.expires <= Date.now() || card.credential !== pin) {
+      if (card.expires <= Date.now()) {
         await this.storage.delete(key);
         pending.delete(key);
         continue;
@@ -507,7 +495,7 @@ export class EventHub {
       if (card.issue_id !== input.issue_id || card.recipient !== input.recipient) {
         return { error: { code: INVALID_PARAMS, message: "Dispatch ID reserved for another handoff" } };
       }
-      return { result: { ticket: key.slice("card:".length), expires: card.expires, previous } };
+      return { result: { ticket: key.slice("form:".length), expires: card.expires, previous } };
     }
     if (!stored) {
       // One slot per distinct event across pending, in-flight and completed handoffs.
@@ -525,43 +513,20 @@ export class EventHub {
     const expires = Math.min(sub.expires, stored?.expires ?? Infinity, Date.now() + 300_000);
     const expired = { error: { code: INVALID_PARAMS, message: "Dispatch confirmation expired" } };
     if (expires <= Date.now()) return expired;
-    const approval: Approval = { ...input, receiver: sub.principal, expires, challenge: webauthn.randomChallenge(), credential: pin, receipt: key };
+    const approval: Approval = { ...input, receiver: sub.principal, expires, receipt: key };
     await this.schedule(expires);
-    await this.storage.put(`card:${ticket}`, approval);
+    await this.storage.put(`form:${ticket}`, approval);
     if (expires <= Date.now()) {
-      await this.storage.delete(`card:${ticket}`);
+      await this.storage.delete(`form:${ticket}`);
       return expired;
     }
     return { result: { ticket, expires, previous } };
   }
 
-  // Only the Access-protected page can reach these methods. The link locates a request, never authorizes it.
-  private async card(body: Record<string, unknown>, confirm: boolean) {
-    const denied = { error: { code: INVALID_PARAMS, message: "Dispatch confirmation unavailable or expired" } };
-    if (!z.uuid().safeParse(body.ticket).success) return denied;
-    const key = `card:${body.ticket}`;
-    const card = await this.storage.get<Approval>(key);
-    if (!card?.credential || card.receiver !== this.env.DISPATCH_RECEIVER_GRANT || card.credential !== this.env.DISPATCH_PASSKEY ||
-        card.expires <= Date.now()) return denied;
-    const [id, publicKey] = card.credential.split(".");
-    const { recipient, issue_id, event_id, challenge, expires } = card;
-    if (!confirm) {
-      if (!await this.activeRoute(card)) return denied;
-      return { result: { recipient, issue_id, event_id, challenge, expires, id } };
-    }
-    const assertion = signedApproval.safeParse(body.assertion);
-    if (!assertion.success || assertion.data.rawId !== id) return denied;
-    try {
-      await webauthn.verifyAuthentication(assertion.data, { id, publicKey, algorithm: "ES256", transports: [] },
-        { origin: ISSUER, challenge, userVerified: true });
-    } catch { return denied; }
-    return this.consume(key, card);
-  }
-
   private async confirmForm(input: DispatchInput, ticket: unknown) {
     const denied = { error: { code: INVALID_PARAMS, message: "Dispatch form unavailable or already used" } };
     if (!z.uuid().safeParse(ticket).success) return denied;
-    const key = `card:${ticket}`;
+    const key = `form:${ticket}`;
     const card = await this.storage.get<Approval>(key);
     if (!card) {
       // A replay can read a successful receipt but can never reopen a failed attempt.
@@ -570,7 +535,7 @@ export class EventHub {
           record.recipient !== input.recipient || !await this.activeRoute(input)) return denied;
       return { result: { eventId: record.eventId, delivered: true, duplicate: true, attempts: record.attempts } };
     }
-    if (card.credential !== "" || card.receiver !== this.env.DISPATCH_RECEIVER_GRANT ||
+    if (card.receiver !== this.env.DISPATCH_RECEIVER_GRANT ||
         card.sender !== input.sender || card.profile !== input.profile || card.recipient !== input.recipient ||
         card.issue_id !== input.issue_id || card.event_id !== input.event_id) return denied;
     return this.consume(key, card);
@@ -688,7 +653,8 @@ export class EventHub {
     for (const [key, verified] of await this.storage.list<{ expires: number }>({ prefix: "verified:" })) {
       if (verified.expires <= now) await this.storage.delete(key);
     }
-    for (const prefix of ["dispatch:", "card:"]) {
+    // Expire old web tickets without ever accepting them as form responses.
+    for (const prefix of ["dispatch:", "form:", "card:"]) {
       for (const [key, record] of await this.storage.list<{ expires: number }>({ prefix })) {
         if (record.expires <= now) await this.storage.delete(key);
         else next = Math.min(next, record.expires);
@@ -724,7 +690,7 @@ export class EventHub {
 interface SubscribeInput { id: string; principal: string; profile: string; eventName?: EventName; args: EventArgs; url: string; secret: string; hash: string; ttlMs?: number | null }
 type HubEnv = UpstreamEnv & { EVENT_HUB?: { idFromName(name: string): unknown; get(id: unknown): { fetch(input: string, init?: RequestInit): Promise<Response> } } };
 
-export async function hub(env: HubEnv, path: string, body: unknown): Promise<Record<string, unknown>> {
+async function hub(env: HubEnv, path: string, body: unknown): Promise<Record<string, unknown>> {
   const ns = env.EVENT_HUB;
   if (!ns) throw new ProtocolError(-32603, "Event storage unavailable");
   const response = await ns.get(ns.idFromName("events")).fetch(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) });
@@ -734,7 +700,7 @@ export async function hub(env: HubEnv, path: string, body: unknown): Promise<Rec
 
 // ---- MCP methods ------------------------------------------------------------------------------
 
-export async function requestDispatch(env: UpstreamEnv, principal: Principal, input: DispatchRequest & { ticket?: string }, path: "/dispatch" | "/prepare-card"): Promise<Record<string, unknown>> {
+export async function requestDispatch(env: UpstreamEnv, principal: Principal, input: DispatchRequest & { ticket?: string }, path: "/dispatch" | "/prepare-form"): Promise<Record<string, unknown>> {
   const answer = await hub(env as HubEnv, path, { ...input, sender: principal.id, profile: principal.profile });
   if (answer.error) {
     const error = answer.error as { code: number; message: string; data?: unknown };

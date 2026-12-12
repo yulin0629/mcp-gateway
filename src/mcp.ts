@@ -5,7 +5,6 @@ import { z } from "zod";
 import { visible } from "./backends.ts";
 import type { Backend } from "./backends.ts";
 import { dispatchRole, dispatchToolSchema, requestDispatch, registerEvents } from "./events.ts";
-import { ISSUER } from "./oauth.ts";
 import type { Principal } from "./oauth.ts";
 import { UpstreamError, callTool, configured, listTools } from "./upstream.ts";
 import type { UpstreamEnv, UpstreamTool } from "./upstream.ts";
@@ -92,7 +91,7 @@ const writeConfig = {
 const dispatchConfig = {
   annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   _meta: { securitySchemes: SECURITY },
-  description: "Request one explicitly authorized Linear work item for one configured recipient. Call only after the user explicitly authorized this dispatch. The recipient handle is an opaque setup value, and event_id is the idempotency key. If pending, show the user the exact approvalUrl as a link. Only the owner can approve it. Repeat with the same IDs to check delivery. A delivered receipt means the callback acknowledged the event. Verify the recipient session to confirm execution.",
+  description: "Request one explicitly authorized Linear work item for one configured recipient. Call only after the user explicitly authorized this dispatch. The recipient handle is an opaque setup value, and event_id is the idempotency key. Requires confirmation in a trusted MCP client supporting forms. Repeat with the same IDs to check delivery. A delivered receipt means the callback acknowledged the event. Verify the recipient session to confirm execution.",
   inputSchema: dispatchToolSchema,
 };
 
@@ -190,9 +189,7 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
     server.registerTool("request_dispatch", dispatchConfig, async ({ recipient, issue_id, event_id }, ctx) => {
       const handoff = { recipient, issue_id: issue_id.toLowerCase(), event_id: event_id.toLowerCase() };
       const responses = ctx.mcpReq.inputResponses;
-      const pinned = env.DISPATCH_PASSKEY !== undefined;
-      if (pinned && responses) return text("Use the owner approval link for this dispatch.", true);
-      if (!pinned && !z.object({ "io.modelcontextprotocol/clientCapabilities": z.object({
+      if (!z.object({ "io.modelcontextprotocol/clientCapabilities": z.object({
         elicitation: z.union([z.strictObject({}), z.object({ form: z.object({}) })]),
       }) }).safeParse(ctx.mcpReq.envelope).success) return text("Dispatch requires form support.", true);
 
@@ -205,7 +202,7 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
           }
           result = await requestDispatch(env, principal, { ...handoff, ticket }, "/dispatch");
         } else {
-          result = await requestDispatch(env, principal, handoff, "/prepare-card");
+          result = await requestDispatch(env, principal, handoff, "/prepare-form");
         }
       } catch (err) {
         return text(err instanceof ProtocolError && err.code === -32602 ? err.message : "Dispatch unavailable.", true);
@@ -215,18 +212,11 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
       }
       const ticket = z.uuid().safeParse(result.ticket);
       if (!ticket.success) return text("Invalid dispatch approval.", true);
-      if (!pinned) {
-        return inputRequired({ inputRequests: { [ticket.data]: inputRequired.elicit({
-          message: `Send Linear issue ${handoff.issue_id} to subscription ${recipient}? Dispatch ID: ${handoff.event_id}`,
-          requestedSchema: z.object({ approve: z.boolean().describe("Approve this single dispatch") }),
-        }) } });
-      }
-      const approvalUrl = `${ISSUER}/admin/dispatch?ticket=${ticket.data}`;
-      const status = result.previous ? `上次未確認送達，重試需要重新核准。${JSON.stringify(result.previous)}` : "等待核准。";
-      return {
-        ...text(`${status}請在連結到期前核對收件者與工單，再用通行密鑰確認。\n${approvalUrl}`),
-        structuredContent: { status: "pending", approvalUrl, expires: result.expires, previous: result.previous, ...handoff },
-      };
+      const previous = result.previous ? `Previous attempt: ${JSON.stringify(result.previous)}. ` : "";
+      return inputRequired({ inputRequests: { [ticket.data]: inputRequired.elicit({
+        message: previous + `Send Linear issue ${handoff.issue_id} to subscription ${recipient}? Dispatch ID: ${handoff.event_id}`,
+        requestedSchema: z.object({ approve: z.boolean().describe("Approve this single dispatch") }),
+      }) } });
     });
   }
 

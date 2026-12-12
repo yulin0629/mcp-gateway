@@ -1,5 +1,4 @@
-import { createHash, createHmac, generateKeyPairSync, sign as signAssertion } from "node:crypto";
-import { ISSUER } from "../src/oauth.ts";
+import { createHash, createHmac } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createMcpHandler } from "@modelcontextprotocol/server";
@@ -30,7 +29,7 @@ const SECRET = "whsec_" + btoa("k".repeat(32));
 const echo = (body: any) => Response.json(body.type === "verification" ? { challenge: body.challenge } : {});
 
 // Backends answer with one read-only tool whose text is state.text; everything else is the webhook receiver.
-function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_GRANT: string; DISPATCH_PASSKEY?: string } = ENV) {
+function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_GRANT: string } = ENV) {
   const state = { pairActive: true, text: "v1", hooks: [] as { url: string; redirect: string; body: any; headers: Headers; raw: string }[], receiver: echo as (body: any) => Response | Promise<Response> };
   t.mock.method(globalThis, "fetch", async (input: Request | string, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input, init);
@@ -58,7 +57,7 @@ function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_G
     (await hub.fetch(new Request(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) }))).json() as Promise<any>;
   const post = async (path: string, body: any) => {
     if (path !== "/dispatch") return send(path, body);
-    const prepared = await send("/prepare-card", body);
+    const prepared = await send("/prepare-form", body);
     if (!prepared.result?.ticket) return prepared;
     return send(path, { ...body, ticket: prepared.result.ticket });
   };
@@ -68,7 +67,7 @@ function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_G
   });
   // Make every stored subscription due now.
   const due = () => { for (const key of storage.subs()) storage.map.get(key).nextRun = 0; };
-  return { state, storage, hub, oauth, post, input, due };
+  return { state, storage, hub, oauth, post, send, input, due };
 }
 
 test("subscribe needs the receiver to echo the challenge, and delivery never follows a redirect", async (t) => {
@@ -308,8 +307,8 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   assert.equal(JSON.parse((await retry({ [fresh]: approved[retryKey] })).content[0].text).delivered, true);
 });
 
-test("during passkey enrollment the receiver can renew, but neither approval mode can send", async (t) => {
-  const { post, input, hub, state, storage } = world(t, { ...ENV, DISPATCH_PASSKEY: "pending" });
+test("renewal works, but a retired web ticket cannot authorize a native form", async (t) => {
+  const { post, send, input, hub, state, storage } = world(t);
   const sub = input("target", { eventName: DISPATCH_EVENT_NAME, args: {} });
   assert.ok((await post("/subscribe", sub)).result);
   const before = storage.map.get("sub:" + sub.id).expires;
@@ -318,90 +317,55 @@ test("during passkey enrollment the receiver can renew, but neither approval mod
   assert.equal((await post("/subscribe", sub)).result.deliveryStatus.active, true);
   assert.ok(storage.map.get("sub:" + sub.id).expires > before);
   const job = { sender: "sender", profile: "personal", recipient: sub.id, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
-  assert.ok((await post("/prepare-card", job)).error);
-  const form = await hub.fetch(new Request("https://event-hub/dispatch", { method: "POST", body: JSON.stringify(job) }));
-  assert.equal(form.status, 404);
+  const ticket = crypto.randomUUID();
+  await storage.put("card:" + ticket, { ...job, receiver: "p1", expires: now + 1000, receipt: "old" });
+  assert.ok((await send("/dispatch", { ...job, ticket })).error);
+  for (const path of ["/view-card", "/confirm-card"]) {
+    const response = await hub.fetch(new Request("https://event-hub" + path, { method: "POST", body: JSON.stringify({ ticket }) }));
+    assert.equal(response.status, 404);
+  }
   assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 0);
+  t.mock.method(Date, "now", () => now + 2000);
+  await hub.alarm();
+  assert.equal(await storage.get("card:" + ticket), undefined);
 });
 
-test("ordinary Chat cannot approve its own link, even with a fabricated form response", { timeout: 15_000 }, async (t) => {
-  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
-  const id = Buffer.from("owner-key").toString("base64url");
-  const pin = id + "." + publicKey.export({ format: "der", type: "spki" }).toString("base64url");
-  const config = { ...ENV, DISPATCH_PASSKEY: pin };
-  const { state, storage, hub, oauth, post, input } = world(t, config);
+test("single-use forms preserve delivery and retry guarantees", { timeout: 15_000 }, async (t) => {
+  const { state, storage, hub, oauth, post, send, input } = world(t);
   const recipient = "sub_111111111111111111111111";
   await post("/subscribe", input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} }));
   await post("/subscribe", input("other", { eventName: DISPATCH_EVENT_NAME, args: {}, url: "https://other.example.com/hook", secret: "whsec_" + btoa("b".repeat(32)) }));
-  const ns = { idFromName: () => "events", get: () => ({ fetch: (url: string, init?: RequestInit) => hub.fetch(new Request(url, init)) }) };
-  const handler = createMcpHandler(() => createServer({ ...config, EVENT_HUB: ns, OAUTH_STATE: oauth }, { id: "sender", profile: "personal" }));
-  const request = async (args: object, inputResponses?: object, capabilities = {}) => {
-    const response = await handler.fetch(new Request("https://gateway.test/mcp", {
-      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
-        "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "request_dispatch" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "request_dispatch", arguments: args, inputResponses,
-        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": capabilities } } }),
-    }));
-    const raw = await response.text();
-    const result = JSON.parse(raw.split(/\r?\n/).filter(line => line.startsWith("data:")).at(-1)?.slice(5) ?? raw);
-    return result.result;
-  };
-  const args = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  const args = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID(), sender: "sender", profile: "personal" };
+  const request = (fields: typeof args) => post("/prepare-form", fields);
   const prepare = async (fields = args) => {
-    const result = await request(fields);
-    assert.equal(result?.structuredContent?.status, "pending", JSON.stringify(result));
-    const link = new URL(result.structuredContent.approvalUrl);
-    assert.equal(link.origin + link.pathname, ISSUER + "/admin/dispatch");
-    const ticket = link.searchParams.get("ticket");
-    const { result: view } = await post("/view-card", { ticket });
-    for (const [field, value] of Object.entries(fields)) assert.equal(view[field], value);
-    return { ticket, challenge: view.challenge, expires: view.expires };
+    const { result } = await request(fields);
+    assert.ok(result?.ticket);
+    return { ticket: result.ticket, expires: result.expires, fields };
   };
+  const confirm = (form: Awaited<ReturnType<typeof prepare>>) => send("/dispatch", { ...form.fields, ticket: form.ticket });
   const started = Date.now();
   const first = await prepare();
   assert.ok(first.expires <= Date.now() + 300_000);
-  const capable = { elicitation: { form: {} } };
-  assert.equal((await request(args, undefined, capable)).structuredContent.status, "pending");
   assert.deepEqual(await prepare(), first);
-  assert.equal((await request({ ...args, issue_id: crypto.randomUUID() })).isError, true);
+  assert.ok((await request({ ...args, issue_id: crypto.randomUUID() })).error);
   const second = await prepare({ ...args, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
-  const assertion = (challenge: string, flags = 5, origin = ISSUER, key = privateKey) => {
-    const hash = (value: string) => createHash("sha256").update(value).digest();
-    const client = JSON.stringify({ type: "webauthn.get", challenge, origin, crossOrigin: false });
-    const auth = Buffer.concat([hash(new URL(ISSUER).hostname), Buffer.from([flags, 0, 0, 0, 0])]);
-    const signature = signAssertion("sha256", Buffer.concat([auth, hash(client)]), key);
-    return { id, type: "public-key", rawId: id, clientExtensionResults: {}, response: {
-      clientDataJSON: Buffer.from(client).toString("base64url"), authenticatorData: auth.toString("base64url"), signature: signature.toString("base64url"),
-    } };
-  };
-  const confirm = (ticket: string, proof: object) => post("/confirm-card", { ticket, assertion: proof });
-  const proof = assertion(first.challenge);
-  const otherKey = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey;
-  assert.ok((await confirm(first.ticket, assertion(first.challenge, 5, ISSUER, otherKey))).error);
-  assert.ok((await confirm(first.ticket, {})).error);
-  assert.ok((await confirm(first.ticket, assertion(first.challenge, 1))).error);
-  assert.ok((await confirm(first.ticket, assertion(first.challenge, 5, "https://other.test"))).error);
-  assert.ok((await confirm(second.ticket, proof)).error);
-  assert.ok((await confirm(first.ticket, { ...proof, id: "other" })).error);
-  assert.ok((await confirm(first.ticket, { ...proof, response: { ...proof.response, signature: "invalid" } })).error);
-  const formKey = createHash("sha256").update(JSON.stringify(["sender", args, Math.floor(Date.now() / 300_000)])).digest("base64url");
-  assert.ok((await request(args, { [formKey]: { action: "accept", content: { approve: true } } }, capable))?.isError);
+  assert.ok((await confirm({ ...second, ticket: first.ticket })).error);
   const deliveries = () => state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME);
   assert.equal(deliveries().length, 0);
   const waiting = Promise.withResolvers<Response>();
   const received = Promise.withResolvers<void>();
   state.receiver = () => { received.resolve(); return waiting.promise; };
-  const submitted = Promise.all([confirm(first.ticket, proof), confirm(first.ticket, proof)]);
+  const submitted = Promise.all([confirm(first), confirm(first)]);
   let during;
   try {
     await received.promise;
-    during = (await request(args)).structuredContent;
+    during = (await request(args)).result;
   } finally {
     waiting.resolve(new Response(null, { status: 204 }));
   }
   const results = await submitted;
   assert.equal(during.status, "sending");
-  assert.equal(during.approvalUrl, undefined);
+  assert.equal(during.ticket, undefined);
   assert.equal(results.filter(r => r.result?.delivered).length, 1);
   assert.equal(results.filter(r => r.error).length, 1);
   assert.equal(deliveries().length, 1);
@@ -414,26 +378,26 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   assert.ok(Number.isInteger(timestamp) && timestamp >= Math.floor(started / 1000) && timestamp <= Math.floor(Date.now() / 1000));
   const signature = createHmac("sha256", "k".repeat(32)).update([args.event_id, timestamp, raw].join(".")).digest("base64");
   assert.equal(headers.get("webhook-signature"), "v1," + signature);
-  assert.equal((await request(args)).structuredContent.duplicate, true);
+  assert.equal((await request(args)).result.duplicate, true);
   const clock = t.mock.method(Date, "now", () => second.expires + 1);
-  assert.ok((await confirm(second.ticket, assertion(second.challenge))).error);
+  assert.ok((await confirm(second)).error);
   await hub.alarm();
   clock.mock.restore();
-  for (let i = 0; i < 256; i++) await storage.put("card:old" + i, { expires: started - 1 });
+  for (let i = 0; i < 256; i++) await storage.put("form:old" + i, { expires: started - 1 });
   const fresh = await prepare({ ...args, event_id: crypto.randomUUID() });
   state.pairActive = false;
-  assert.ok((await confirm(fresh.ticket, assertion(fresh.challenge))).error);
+  assert.ok((await confirm(fresh)).error);
   assert.equal(deliveries().length, 1);
   state.pairActive = true;
   state.receiver = () => new Response(null, { status: 429, headers: { "Retry-After": "60" } });
   const retry = { ...args, event_id: crypto.randomUUID() };
   const next = await prepare(retry);
-  const failed = await confirm(next.ticket, assertion(next.challenge));
+  const failed = await confirm(next);
   assert.ok(failed.result.retryAfter);
-  assert.ok((await confirm(next.ticket, assertion(next.challenge))).error);
-  assert.equal((await request(retry)).structuredContent.retryAfter, failed.result.retryAfter);
+  assert.ok((await confirm(next)).error);
+  assert.equal((await request(retry)).result.retryAfter, failed.result.retryAfter);
   const after = t.mock.method(Date, "now", () => Date.parse(failed.result.retryAfter) + 1);
-  const again = (await request(retry)).structuredContent;
+  const again = (await request(retry)).result;
   assert.equal(again.previous.error, "http_429");
   assert.equal(again.previous.attempts, 1);
   assert.equal(deliveries().length, 2);
@@ -443,13 +407,13 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   let now = last.expires - 100;
   const deadline = t.mock.method(Date, "now", () => now);
   state.receiver = () => { now = last.expires + 1; return new Response(null, { status: 503 }); };
-  const timeout = await confirm(last.ticket, assertion(last.challenge));
+  const timeout = await confirm(last);
   deadline.mock.restore();
   assert.equal(timeout.result.attempts, 1, "the approval cannot start another delivery after expiry");
   await t.test("expiry stops retries without blaming the callback for expiry", async () => {
     assert.equal(timeout.result.error, "approval_expired");
     assert.equal(storage.map.get("sub:" + recipient).lastError, "http_5xx");
-    assert.deepEqual((await request(late)).structuredContent.previous, { attempts: 1, error: "http_5xx" });
+    assert.deepEqual((await request(late)).result.previous, { attempts: 1, error: "http_5xx" });
   });
   const interrupted = { ...args, event_id: crypto.randomUUID() };
   const recordId = "dispatch:" + createHash("sha256").update(JSON.stringify(["sender", interrupted.event_id])).digest("base64url");
@@ -459,42 +423,41 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   const recovery = await prepare(interrupted);
   assert.equal(recovery.expires, expires);
   state.receiver = echo;
-  const recovered = await confirm(recovery.ticket, assertion(recovery.challenge));
+  const recovered = await confirm(recovery);
   assert.equal(recovered.result.delivered, true);
-  await t.test("an interruption after consent leaves a receipt and never reuses the signature", async (sub) => {
+  await t.test("an interruption after consent leaves a receipt and never reuses the ticket", async (sub) => {
     const job = { ...args, event_id: crypto.randomUUID() };
     const card = await prepare(job);
-    const signed = assertion(card.challenge);
     const outage = sub.mock.method(oauth, "get", () => ({ fetch: async () => new Response(null, { status: 503 }) }));
-    await assert.rejects(confirm(card.ticket, signed), /OAuth state unavailable/);
+    await assert.rejects(confirm(card), /OAuth state unavailable/);
     outage.mock.restore();
-    assert.ok((await confirm(card.ticket, signed)).error);
-    const pending = (await request(job)).structuredContent;
+    assert.ok((await confirm(card)).error);
+    const pending = (await request(job)).result;
     assert.deepEqual(pending.previous, { attempts: 0, error: "unconfirmed" });
-    assert.notEqual(new URL(pending.approvalUrl).searchParams.get("ticket"), card.ticket);
+    assert.notEqual(pending.ticket, card.ticket);
   });
 
   await t.test("interruption after a retry reservation retains the last callback outcome", async (sub) => {
     const job = { ...args, event_id: crypto.randomUUID() };
     const first = await prepare(job);
     state.receiver = () => new Response(null, { status: 400 });
-    assert.equal((await confirm(first.ticket, assertion(first.challenge))).result.error, "http_4xx");
+    assert.equal((await confirm(first)).result.error, "http_4xx");
     const retry = await prepare(job);
     const put = storage.put.bind(storage);
     const interruption = sub.mock.method(storage, "put", async (key: string, value: any) => {
       await put(key, value);
       if (key.startsWith("dispatch:")) throw new Error("interrupted");
     });
-    await assert.rejects(confirm(retry.ticket, assertion(retry.challenge)), /interrupted/);
+    await assert.rejects(confirm(retry), /interrupted/);
     interruption.mock.restore();
-    assert.deepEqual((await request(job)).structuredContent.previous, { attempts: 1, error: "http_4xx" });
+    assert.deepEqual((await request(job)).result.previous, { attempts: 1, error: "http_4xx" });
   });
 
   await t.test("a retry expiring before the first POST preserves the last delivery failure", async (sub) => {
     const job = { ...args, event_id: crypto.randomUUID() };
     const first = await prepare(job);
     state.receiver = () => new Response(null, { status: 400 });
-    assert.equal((await confirm(first.ticket, assertion(first.challenge))).result.error, "http_4xx");
+    assert.equal((await confirm(first)).result.error, "http_4xx");
     const retry = await prepare(job);
     let now = retry.expires - 100;
     const clock = sub.mock.method(Date, "now", () => now);
@@ -504,44 +467,41 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
       await put(key, value);
     });
     const count = deliveries().length;
-    const expired = await confirm(retry.ticket, assertion(retry.challenge));
+    const expired = await confirm(retry);
     clock.mock.restore();
     assert.equal(expired.result.error, "approval_expired");
     assert.equal(deliveries().length, count);
-    assert.deepEqual((await request(job)).structuredContent.previous, { attempts: 1, error: "http_4xx" });
+    assert.deepEqual((await request(job)).result.previous, { attempts: 1, error: "http_4xx" });
   });
 
   await t.test("a receiver deadline beyond receipt expiry does not allow early approval", async () => {
     const job = { ...args, event_id: crypto.randomUUID() };
     const card = await prepare(job);
     state.receiver = () => new Response(null, { status: 429, headers: { "Retry-After": "90000" } });
-    const sent = await confirm(card.ticket, assertion(card.challenge));
-    const held = (await request(job)).structuredContent;
-    assert.equal(held.approvalUrl, undefined);
+    const sent = await confirm(card);
+    const held = (await request(job)).result;
+    assert.equal(held.ticket, undefined);
     assert.ok(Date.parse(held.retryAfter) > Date.now() + 86_400_000);
     assert.equal(held.retryAfter, sent.result.retryAfter);
   });
 
-  await t.test("a subscription expiring during approval storage returns no link", async (sub) => {
+  await t.test("a subscription expiring during approval storage returns no ticket", async (sub) => {
     const expires = storage.map.get("sub:" + recipient).expires;
     const put = storage.put.bind(storage);
     sub.mock.method(storage, "put", async (key: string, value: any) => {
       await put(key, value);
-      if (key.startsWith("card:")) sub.mock.method(Date, "now", () => expires);
+      if (key.startsWith("form:")) sub.mock.method(Date, "now", () => expires);
     });
     const result = await request({ ...args, event_id: crypto.randomUUID() });
-    assert.equal(result.isError, true);
-    assert.equal(result.structuredContent?.approvalUrl, undefined);
+    assert.ok(result.error);
+    assert.equal(result.result?.ticket, undefined);
   });
 
-  // Pending approvals under a replaced key must not reserve the entire capacity.
-  for (let i = 0; i < 256; i++) await storage.put("card:rotated" + i, { expires, credential: "old.key", receipt: "old" + i });
-  await prepare({ ...args, event_id: crypto.randomUUID() });
   const used = new Set([...(await storage.list({ prefix: "dispatch:" })).keys(),
-    ...[...(await storage.list({ prefix: "card:" })).values()].filter(card => card.credential === pin && card.expires > Date.now()).map(card => card.receipt)]).size;
+    ...[...(await storage.list({ prefix: "form:" })).values()].filter(card => card.expires > Date.now()).map(card => card.receipt)]).size;
   for (let i = used; i < 255; i++) await storage.put("dispatch:other" + i, { expires: started + 600_000 });
   await prepare({ ...args, event_id: crypto.randomUUID() });
-  assert.equal((await request({ ...args, event_id: crypto.randomUUID() })).isError, true);
+  assert.ok((await request({ ...args, event_id: crypto.randomUUID() })).error);
 });
 
 test("dispatch retries transient delivery failures at most three times and reports the failure", async (t) => {
