@@ -8,6 +8,7 @@
 //   POST /admin/<op>         a write operation from the page's form: 303 back to the page
 // A body is JSON, or a form body with the dashboard's own Origin: a script, which has no Origin, sends JSON.
 import { accessCaller, type AccessEnv } from "../access.ts";
+import { dispatchPage, DISPATCH_SCRIPT } from "./dispatch.ts";
 import { limitedBody } from "../body.ts";
 import { OPS, inputSchema, listServers, parseInput } from "./ops.ts";
 import type { AdminContext, AdminOp, Failure, IdKind, Result, Section } from "./ops.ts";
@@ -38,7 +39,7 @@ function refuse(error: string, status: number, message?: string): Response {
 function crossSite(request: Request, path: string): boolean {
   const site = request.headers.get("Sec-Fetch-Site");
   if (!site || site === "same-origin" || site === "none") return false;
-  return !(request.method === "GET" && path === "/admin" && request.headers.get("Sec-Fetch-Mode") === "navigate");
+  return !(request.method === "GET" && (path === "/admin" || path === "/admin/dispatch") && request.headers.get("Sec-Fetch-Mode") === "navigate");
 }
 
 let styleHash: Promise<string> | undefined;
@@ -97,8 +98,19 @@ export async function admin(request: Request, ctx: AdminContext, env: AccessEnv)
 
   const get = request.method === "GET";
   if (path === "/admin") return get ? page(ctx, url) : refuse("method_not_allowed", 405);
-  if (path === "/admin/webmcp.js") {
-    return get ? new Response(CLIENT_SCRIPT, { headers: { ...COMMON, "Content-Type": "text/javascript; charset=utf-8" } }) : refuse("method_not_allowed", 405);
+  if (path === "/admin/dispatch") {
+    const csp = await contentSecurityPolicy();
+    try {
+      return await dispatchPage(request, env as Record<string, unknown>, body => new Response(
+        `<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>派工確認</title><style>${STYLE}</style><main>${body}</main><script src="/admin/dispatch.js"></script></html>`,
+        { headers: { ...COMMON, "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": csp,
+          "X-Frame-Options": "DENY", "Cross-Origin-Opener-Policy": "same-origin", "Referrer-Policy": "no-referrer" } }));
+    } catch { return refuse("unavailable", 503); }
+  }
+  if (path === "/admin/webmcp.js" || path === "/admin/dispatch.js") {
+    const script = path === "/admin/webmcp.js" ? CLIENT_SCRIPT : DISPATCH_SCRIPT;
+    return get ? new Response(script, { headers: { ...COMMON, "Content-Type": "text/javascript; charset=utf-8" } }) : refuse("method_not_allowed", 405);
   }
   if (path === "/admin/api") {
     if (!get) return refuse("method_not_allowed", 405);

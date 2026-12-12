@@ -25,18 +25,38 @@ for shell on the owner's machines (see below).
 
 ## Dispatch a Linear issue
 
+**Ordinary Chat, with a pinned passkey.** Set `DISPATCH_PASSKEY` to `pending` during enrollment.
+This blocks both approval modes while keeping subscription renewal available. The owner opens
+`/admin/dispatch` on the gateway through Cloudflare Access and creates an ES256 passkey.
+Pin the exact public value displayed on the owner's device as the Worker binding `DISPATCH_PASSKEY`
+(`credentialId.spki`, both base64url). Verify the value directly with the owner through a trusted channel.
+Only a deployment administrator can set the pin. The page never accepts a new key for the server.
+Use a browser with WebAuthn JSON support. To replace the key, set the pin to `pending`
+and repeat enrollment and pinning.
+
+**Trusted form clients.** When the binding is absent the original in-chat MCP form applies. This mode
+relies on the authenticated client to enforce the click. Each form uses a single-use ticket valid for at most
+five minutes. Request a new form to retry a failed delivery. Use the pin whenever the sender must be unable to approve its own requests.
+Removing the pin restores this mode, so disable pairing before removing it.
+
 Dispatch is disabled by default. After owner approval, set the Worker variables `DISPATCH_SENDER_GRANT`
 and `DISPATCH_RECEIVER_GRANT` to connector IDs from the admin dashboard: active grants on `/mcp` with the
 same profile. With two grants, the receiver can subscribe and only the sender can publish. When the chat and
 Dot share a grant (one ChatGPT account), set both variables to that grant; it can then publish to its own
-subscription. Every send still needs the in-chat confirmation, and the 256-receipt cap bounds a loop to 256
-events a day.
+subscription. The 256-receipt cap bounds the number of distinct events per day.
 
 Rescan the plugin and have the intended Dot subscribe to `dispatch.requested` with empty arguments.
-The receiver renews before `refreshBefore` (up to 24 hours). Save the subscription ID from that setup as the sender's destination. Use a trusted ChatGPT connector with MCP form elicitation. For an explicitly approved handoff, pass that destination as `recipient`, the Linear issue
-UUID as `issue_id`, a fresh UUID as `event_id`, then approve the matching in-chat form. The form response comes from the
-authenticated client. A decline or a client that cannot return the confirmation leaves the event unsent.
-Reuse the UUID on retry.
+The receiver renews before `refreshBefore` (up to 24 hours). Save the verified subscription ID.
+Call `request_dispatch` only on explicit instruction, with that ID as `recipient`, the Linear issue UUID as
+`issue_id` and a fresh UUID as `event_id`. Reuse all three IDs on retry.
+
+With the passkey pinned, the tool returns a pending approval link. Show the owner that link and the three
+IDs in chat. The link expires within five minutes. Opening it only displays the stored handoff.
+The owner checks all three IDs and approves with the pinned passkey. The gateway verifies the signature,
+user verification, origin, and one-time challenge before sending. During delivery the tool reports
+`sending`. A repeated tool call after successful delivery returns the recorded receipt. A failed delivery can be retried with a fresh approval after
+any `retryAfter` deadline.
+
 The signed event carries the issue UUID. The Dot reads the issue through its own Linear grant.
 
 EventHub pushes immediately, checks both grants before each attempt, and retries transient failures up to
@@ -44,7 +64,7 @@ three total attempts. When a transient response specifies a future retry time, t
 `retryAfter`; retry the same event ID after that time. While the route is active, a duplicate request returns its recorded result for 24 hours (up to 256 retained receipts); after a failed result, a confirmed retry with the same event ID starts a new three-attempt budget. An inactive route cannot confirm a previous delivery. If the receiver accepts
 a request but its acknowledgement is lost, another copy can arrive with the same event ID. Before applying
 a side effect the receiver must recognize that ID, for example from a receipt on the same Linear issue.
-A successful tool result means the callback acknowledged delivery. Check the Dot session separately.
+Only `delivered: true` confirms callback acknowledgement. Check the Dot session separately for execution.
 
 To disable dispatch, remove either pairing variable. Before restoring a Worker version that predates dispatch,
 delete its dispatch subscriptions from the admin dashboard. Existing tool watches use their original IDs.
