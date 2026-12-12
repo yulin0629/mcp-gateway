@@ -513,6 +513,18 @@ test("dispatch retries transient delivery failures at most three times and repor
   assert.equal(state.hooks.length, before + 4);
 });
 
+test("trusted forms can recover an interrupted final attempt under the same event ID", async (t) => {
+  const { state, storage, post, input } = world(t);
+  await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  const job = { sender: "sender", profile: "personal", recipient: "target", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  const key = "dispatch:" + createHash("sha256").update(JSON.stringify([job.sender, job.event_id])).digest("base64url");
+  await storage.put(key, { eventId: job.event_id, issueId: job.issue_id, recipient: job.recipient, expires: Date.now() + 60_000,
+    timestamp: new Date().toISOString(), status: "pending", attempts: 3, error: "unconfirmed" });
+  assert.equal((await post("/dispatch", job)).result.delivered, false);
+  assert.equal((await post("/dispatch", job)).result.delivered, true);
+  assert.equal(state.hooks.filter(h => h.body.eventId === job.event_id).length, 1);
+});
+
 test("a retry deadline on the last attempt still holds back a retry of the failed handoff", async (t) => {
   const { state, post, input } = world(t);
   await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));

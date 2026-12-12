@@ -635,7 +635,8 @@ export class EventHub {
         }
       }
     }
-    if (previous && previous.attempts > 0 && record.attempts === (reopened ? 0 : previous.attempts)) {
+    if (previous && previous.attempts > 0 && (record.error === "approval_expired" || record.error === "inactive") &&
+        record.attempts === (reopened ? 0 : previous.attempts)) {
       // A reservation can expire while signing. Report this refusal without erasing the last POST outcome.
       await this.storage.put(dedupeKey, previous);
       return receipt();
