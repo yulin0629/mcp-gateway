@@ -389,6 +389,9 @@ export class EventHub {
   // upgrade: per-grant reservations if subscribes ever become frequent.
   private queue: Promise<unknown> = Promise.resolve();
 
+  // Covers the gap between consuming an approval and completing the callback. After an
+  // isolate restart the durable attempt record controls recovery under a fresh signature.
+  private readonly sending = new Map<string, Approval>();
   private dispatchQueue: Promise<unknown> = Promise.resolve();
   private dispatch(input: DispatchInput | Approval): Promise<Record<string, unknown>> {
     const run = this.dispatchQueue.then(() => this.dispatchNow(input));
@@ -460,7 +463,9 @@ export class EventHub {
     if (typeof pin !== "string" || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(pin) || !sub) {
       return { error: { code: INVALID_PARAMS, message: "Dispatch route or passkey is unavailable" } };
     }
-    const stored = await this.storage.get<DispatchRecord>(await receiptKey(input));
+    const key = await receiptKey(input);
+    const pending = await this.storage.list<Approval>({ prefix: "card:" });
+    const stored = await this.storage.get<DispatchRecord>(key);
     if (stored && (stored.issueId !== input.issue_id || stored.recipient !== input.recipient || stored.expires <= Date.now())) {
       return { error: { code: INVALID_PARAMS, message: "Dispatch ID unavailable" } };
     }
@@ -471,14 +476,29 @@ export class EventHub {
       return { result: { eventId: stored.eventId, delivered: false, attempts: stored.attempts,
         error: stored.error, retryAfter: new Date(stored.retryAt).toISOString() } };
     }
-    const pending = await this.storage.list<Approval>({ prefix: "card:" });
+    const previous = stored ? { attempts: stored.attempts, error: stored.error } : undefined;
+    const inFlight = this.sending.get(key);
+    if (inFlight) {
+      if (inFlight.issue_id !== input.issue_id || inFlight.recipient !== input.recipient) {
+        return { error: { code: INVALID_PARAMS, message: "Dispatch ID reserved for another handoff" } };
+      }
+      return { result: { eventId: input.event_id, status: "sending" } };
+    }
     for (const [key, card] of pending) {
-      if (card.expires <= Date.now() || card.credential !== pin || card.sender !== input.sender ||
+      if (card.expires <= Date.now()) {
+        await this.storage.delete(key);
+        pending.delete(key);
+        continue;
+      }
+      if (card.credential !== pin || card.sender !== input.sender ||
           card.receiver !== sub.principal || card.profile !== input.profile || card.event_id !== input.event_id) continue;
       if (card.issue_id !== input.issue_id || card.recipient !== input.recipient) {
         return { error: { code: INVALID_PARAMS, message: "Dispatch ID reserved for another handoff" } };
       }
-      return { result: { ticket: key.slice("card:".length), expires: card.expires } };
+      return { result: { ticket: key.slice("card:".length), expires: card.expires, previous } };
+    }
+    if (!stored && (await this.storage.list({ prefix: "dispatch:" })).size >= MAX_DISPATCH_RECEIPTS) {
+      return { error: { code: INVALID_PARAMS, message: "Dispatch receipt limit reached; try after expiry" } };
     }
     if (pending.size >= MAX_DISPATCH_RECEIPTS) {
       return { error: { code: INVALID_PARAMS, message: "Too many pending confirmations" } };
@@ -488,7 +508,7 @@ export class EventHub {
     const approval: Approval = { ...input, receiver: sub.principal, expires, challenge: webauthn.randomChallenge(), credential: pin };
     await this.schedule(expires);
     await this.storage.put(`card:${ticket}`, approval);
-    return { result: { ticket, expires } };
+    return { result: { ticket, expires, previous } };
   }
 
   // Only the Access-protected page can reach these methods. The link locates a request, never authorizes it.
@@ -511,8 +531,15 @@ export class EventHub {
       await webauthn.verifyAuthentication(assertion.data, { id, publicKey, algorithm: "ES256", transports: [] },
         { origin: ISSUER, challenge, userVerified: true });
     } catch { return denied; }
-    if (expires <= Date.now() || !await this.storage.delete(key)) return denied;
-    return this.dispatch(card);
+    const receipt = await receiptKey(card);
+    if (expires <= Date.now() || this.sending.has(receipt)) return denied;
+    this.sending.set(receipt, card);
+    try {
+      if (!await this.storage.delete(key)) return denied;
+      return await this.dispatch(card);
+    } finally {
+      this.sending.delete(receipt);
+    }
   }
 
   private async dispatchNow(input: DispatchInput | Approval): Promise<Record<string, unknown>> {

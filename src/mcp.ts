@@ -1,4 +1,4 @@
-import { acceptedContent, inputRequired, McpServer } from "@modelcontextprotocol/server";
+import { acceptedContent, inputRequired, McpServer, ProtocolError } from "@modelcontextprotocol/server";
 import type { Tool } from "@modelcontextprotocol/server";
 import { SkillsExtension, skillEntry } from "@modelcontextprotocol/server/ext/skills";
 import { z } from "zod";
@@ -195,15 +195,18 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
         if (ctx.mcpReq.inputResponses) return text("Use the owner approval link for this dispatch.", true);
         let result;
         try { result = await requestDispatch(env, principal, handoff, "/prepare-card"); }
-        catch { return text("Dispatch unavailable. Check the subscription, approval capacity and event ID.", true); }
-        if (typeof result.delivered === "boolean") {
-          return { ...text(JSON.stringify(result), !result.delivered), structuredContent: result };
+        catch (err) {
+          return text(err instanceof ProtocolError && err.code === -32602 ? err.message : "Dispatch unavailable.", true);
+        }
+        if (result.status === "sending" || typeof result.delivered === "boolean") {
+          return { ...text(JSON.stringify(result), result.delivered === false), structuredContent: result };
         }
         if (!z.uuid().safeParse(result.ticket).success) return text("Invalid approval link.", true);
         const approvalUrl = `${ISSUER}/admin/dispatch?ticket=${result.ticket}`;
+        const status = result.previous ? `上次未確認送達，重試需要重新核准。${JSON.stringify(result.previous)}` : "等待核准。";
         return {
-          ...text(`尚未派工。請在連結到期前核對收件者與工單，再用通行密鑰確認。\n${approvalUrl}`),
-          structuredContent: { status: "pending", approvalUrl, expires: result.expires, ...handoff },
+          ...text(`${status}請在連結到期前核對收件者與工單，再用通行密鑰確認。\n${approvalUrl}`),
+          structuredContent: { status: "pending", approvalUrl, expires: result.expires, previous: result.previous, ...handoff },
         };
       }
       const slot = Math.floor(Date.now() / 300_000);

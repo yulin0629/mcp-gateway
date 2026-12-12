@@ -653,10 +653,12 @@ test("an owner may follow a dispatch link but only submit from the approval page
   assert.match(enrollment.headers.get("Content-Security-Policy")!, /frame-ancestors 'none'/);
   assert.equal((await f.send(path, { headers: navigation })).status, 410);
   assert.equal((await f.send(path, { headers: SERVICE })).status, 403);
-  for (const origin of ["https://other.test", "null", undefined]) {
+  const receipt = { delivered: true, eventId: crypto.randomUUID() };
+  const accepted = setup({ EVENT_HUB: { idFromName: () => "events", get: () => ({ fetch: async () => Response.json({ result: receipt }) }) } });
+  for (const origin of ["https://other.test", "null", undefined, ISSUER]) {
     const headers = { ...OWNER, "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) };
-    assert.equal((await f.send(path, { method: "POST", headers, body: "{}" })).status, 403);
+    const response = await accepted.send(path, { method: "POST", headers, body: "{}" });
+    assert.equal(response.status, origin === ISSUER ? 200 : 403);
+    if (origin === ISSUER) assert.deepEqual(await response.json(), receipt);
   }
-  const invalid = await f.send(path, { method: "POST", headers: { ...OWNER, Origin: ISSUER, "Content-Type": "application/json" }, body: "{}" });
-  assert.equal(invalid.status, 403);
 });

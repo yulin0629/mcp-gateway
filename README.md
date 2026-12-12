@@ -25,6 +25,18 @@ for shell on the owner's machines (see below).
 
 ## Dispatch a Linear issue
 
+**Ordinary Chat, with a pinned passkey.** Before enabling the sender, the owner opens
+`/admin/dispatch` on the gateway through Cloudflare Access and creates an ES256 passkey.
+Pin the exact public value displayed on the owner's device as the Worker binding `DISPATCH_PASSKEY`
+(`credentialId.spki`, both base64url). Verify the value directly with the owner through a trusted channel.
+Only a deployment administrator can set the pin. The page never accepts a new key for the server.
+Use a browser with WebAuthn JSON support. To replace the key, disable the sender first, remove the pin,
+repeat enrollment and pinning, then re-enable the sender.
+
+**Trusted form clients.** When the binding is absent the original in-chat MCP form applies. This mode
+relies on the authenticated client to enforce the click. Use the pin whenever the sender must be unable to approve its own requests.
+Removing the pin restores this mode, so disable pairing before removing it.
+
 Dispatch is disabled by default. After owner approval, set the Worker variables `DISPATCH_SENDER_GRANT`
 and `DISPATCH_RECEIVER_GRANT` to connector IDs from the admin dashboard: active grants on `/mcp` with the
 same profile. With two grants, the receiver can subscribe and only the sender can publish. When the chat and
@@ -36,24 +48,12 @@ The receiver renews before `refreshBefore` (up to 24 hours). Save the verified s
 Call `request_dispatch` only on explicit instruction, with that ID as `recipient`, the Linear issue UUID as
 `issue_id` and a fresh UUID as `event_id`. Reuse all three IDs on retry.
 
-**Ordinary Chat, with a pinned passkey.** Before enabling the sender, the owner opens
-`/admin/dispatch` on the gateway through Cloudflare Access and creates an ES256 passkey.
-Pin the exact public value displayed on the owner's device as the Worker binding `DISPATCH_PASSKEY`
-(`credentialId.spki`, both base64url). Verify the value directly with the owner through a trusted channel.
-Only a deployment administrator can set the pin. The page never accepts a new key for the server.
-Use a browser with WebAuthn JSON support. To replace the key, disable the sender first, remove the pin,
-repeat enrollment and pinning, then re-enable the sender.
-
-With this binding set, the tool returns a pending approval link. Show the owner that link and the three
+With the passkey pinned, the tool returns a pending approval link. Show the owner that link and the three
 IDs in chat. The link expires within five minutes. Opening it only displays the stored handoff.
 The owner checks all three IDs and approves with the pinned passkey. The gateway verifies the signature,
-user verification, origin, and one-time challenge before sending. A repeated tool call after successful
+user verification, origin, and one-time challenge before sending. While delivery is in progress the tool reports `sending`. A repeated tool call after successful
 delivery returns the recorded receipt. A failed delivery can be retried with a fresh approval after
 any `retryAfter` deadline.
-
-**Trusted form clients.** When the binding is absent the original in-chat MCP form applies. This mode
-relies on the authenticated client to enforce the click. A client without elicitation cannot send in that mode.
-Removing the pin restores this mode, so disable pairing before removing it.
 
 The signed event carries the issue UUID. The Dot reads the issue through its own Linear grant.
 

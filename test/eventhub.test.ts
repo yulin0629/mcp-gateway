@@ -1,4 +1,4 @@
-import { createHash, generateKeyPairSync, sign as signAssertion } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, sign as signAssertion } from "node:crypto";
 import { ISSUER } from "../src/oauth.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -27,16 +27,17 @@ const echo = (body: any) => Response.json(body.type === "verification" ? { chall
 
 // Backends answer with one read-only tool whose text is state.text; everything else is the webhook receiver.
 function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_GRANT: string } = ENV) {
-  const state = { pairActive: true, text: "v1", hooks: [] as { url: string; redirect: string; body: any }[], receiver: echo as (body: any) => Response | Promise<Response> };
+  const state = { pairActive: true, text: "v1", hooks: [] as { url: string; redirect: string; body: any; headers: Headers; raw: string }[], receiver: echo as (body: any) => Response | Promise<Response> };
   t.mock.method(globalThis, "fetch", async (input: Request | string, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input, init);
-    const body = await request.json() as any;
+    const raw = await request.text();
+    const body = JSON.parse(raw);
     if (new URL(request.url).hostname.endsWith(".workers.dev")) {
       const result = body.method === "tools/list" ? { tools: [{ name: "get_post", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }] }
         : { content: [{ type: "text", text: state.text }] };
       return Response.json({ jsonrpc: "2.0", id: body.id, result });
     }
-    state.hooks.push({ url: request.url, redirect: init?.redirect ?? request.redirect, body });
+    state.hooks.push({ url: request.url, redirect: init?.redirect ?? request.redirect, body, raw, headers: request.headers });
     return state.receiver(body);
   });
   const storage = new Storage();
@@ -281,17 +282,18 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   const id = Buffer.from("owner-key").toString("base64url");
   const pin = id + "." + publicKey.export({ format: "der", type: "spki" }).toString("base64url");
   const config = { ...ENV, DISPATCH_PASSKEY: pin };
-  const { state, hub, oauth, post, input } = world(t, config);
+  const { state, storage, hub, oauth, post, input } = world(t, config);
   const recipient = "sub_111111111111111111111111";
   await post("/subscribe", input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  await post("/subscribe", input("other", { eventName: DISPATCH_EVENT_NAME, args: {}, url: "https://other.example.com/hook", secret: "whsec_" + btoa("b".repeat(32)) }));
   const ns = { idFromName: () => "events", get: () => ({ fetch: (url: string, init?: RequestInit) => hub.fetch(new Request(url, init)) }) };
   const handler = createMcpHandler(() => createServer({ ...config, EVENT_HUB: ns, OAUTH_STATE: oauth }, { id: "sender", profile: "personal" }));
-  const request = async (args: object, inputResponses?: object) => {
+  const request = async (args: object, inputResponses?: object, capabilities = {}) => {
     const response = await handler.fetch(new Request("https://gateway.test/mcp", {
       method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
         "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "request_dispatch" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "request_dispatch", arguments: args, inputResponses,
-        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } } }),
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": capabilities } } }),
     }));
     const raw = await response.text();
     const result = JSON.parse(raw.split(/\r?\n/).filter(line => line.startsWith("data:")).at(-1)?.slice(5) ?? raw);
@@ -308,21 +310,27 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
     for (const [field, value] of Object.entries(fields)) assert.equal(view[field], value);
     return { ticket, challenge: view.challenge, expires: view.expires };
   };
+  const started = Date.now();
   const first = await prepare();
+  assert.ok(first.expires <= Date.now() + 300_000);
+  const capable = { elicitation: { form: {} } };
+  assert.equal((await request(args, undefined, capable)).structuredContent.status, "pending");
   assert.deepEqual(await prepare(), first);
   assert.equal((await request({ ...args, issue_id: crypto.randomUUID() })).isError, true);
   const second = await prepare({ ...args, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
-  const assertion = (challenge: string, flags = 5, origin = ISSUER) => {
+  const assertion = (challenge: string, flags = 5, origin = ISSUER, key = privateKey) => {
     const hash = (value: string) => createHash("sha256").update(value).digest();
     const client = JSON.stringify({ type: "webauthn.get", challenge, origin, crossOrigin: false });
     const auth = Buffer.concat([hash(new URL(ISSUER).hostname), Buffer.from([flags, 0, 0, 0, 0])]);
-    const signature = signAssertion("sha256", Buffer.concat([auth, hash(client)]), privateKey);
+    const signature = signAssertion("sha256", Buffer.concat([auth, hash(client)]), key);
     return { id, type: "public-key", rawId: id, clientExtensionResults: {}, response: {
       clientDataJSON: Buffer.from(client).toString("base64url"), authenticatorData: auth.toString("base64url"), signature: signature.toString("base64url"),
     } };
   };
   const confirm = (ticket: string, proof: object) => post("/confirm-card", { ticket, assertion: proof });
   const proof = assertion(first.challenge);
+  const otherKey = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey;
+  assert.ok((await confirm(first.ticket, assertion(first.challenge, 5, ISSUER, otherKey))).error);
   assert.ok((await confirm(first.ticket, {})).error);
   assert.ok((await confirm(first.ticket, assertion(first.challenge, 1))).error);
   assert.ok((await confirm(first.ticket, assertion(first.challenge, 5, "https://other.test"))).error);
@@ -330,23 +338,54 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   assert.ok((await confirm(first.ticket, { ...proof, id: "other" })).error);
   assert.ok((await confirm(first.ticket, { ...proof, response: { ...proof.response, signature: "invalid" } })).error);
   const formKey = createHash("sha256").update(JSON.stringify(["sender", args, Math.floor(Date.now() / 300_000)])).digest("base64url");
-  assert.ok((await request(args, { [formKey]: { action: "accept", content: { approve: true } } }))?.isError);
+  assert.ok((await request(args, { [formKey]: { action: "accept", content: { approve: true } } }, capable))?.isError);
   const deliveries = () => state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME);
   assert.equal(deliveries().length, 0);
-  const results = await Promise.all([confirm(first.ticket, proof), confirm(first.ticket, proof)]);
+  const waiting = Promise.withResolvers<Response>();
+  const received = Promise.withResolvers<void>();
+  state.receiver = () => { received.resolve(); return waiting.promise; };
+  const submitted = Promise.all([confirm(first.ticket, proof), confirm(first.ticket, proof)]);
+  await received.promise;
+  const during = (await request(args)).structuredContent;
+  waiting.resolve(new Response(null, { status: 204 }));
+  const results = await submitted;
+  assert.equal(during.status, "sending");
+  assert.equal(during.approvalUrl, undefined);
   assert.equal(results.filter(r => r.result?.delivered).length, 1);
   assert.equal(results.filter(r => r.error).length, 1);
   assert.equal(deliveries().length, 1);
   assert.equal(deliveries()[0].body.eventId, args.event_id);
   assert.deepEqual(deliveries()[0].body.data, { issue_id: args.issue_id });
+  const { headers, raw, url } = deliveries()[0];
+  assert.equal(url, "https://receiver.example.com/hook");
+  assert.equal(headers.get("webhook-id"), args.event_id);
+  const signature = createHmac("sha256", "k".repeat(32)).update([args.event_id, headers.get("webhook-timestamp"), raw].join(".")).digest("base64");
+  assert.equal(headers.get("webhook-signature"), "v1," + signature);
   assert.equal((await request(args)).structuredContent.duplicate, true);
-  const clock = t.mock.method(Date, "now", () => second.expires + 1);
+  const clock = t.mock.method(Date, "now", () => started + 301_000);
   assert.ok((await confirm(second.ticket, assertion(second.challenge))).error);
   clock.mock.restore();
+  for (let i = 0; i < 256; i++) await storage.put("card:old" + i, { expires: started - 1 });
   const fresh = await prepare({ ...args, event_id: crypto.randomUUID() });
   state.pairActive = false;
   assert.ok((await confirm(fresh.ticket, assertion(fresh.challenge))).error);
   assert.equal(deliveries().length, 1);
+  state.pairActive = true;
+  state.receiver = () => new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+  const retry = { ...args, event_id: crypto.randomUUID() };
+  const next = await prepare(retry);
+  const failed = await confirm(next.ticket, assertion(next.challenge));
+  assert.ok(failed.result.retryAfter);
+  assert.ok((await confirm(next.ticket, assertion(next.challenge))).error);
+  assert.equal((await request(retry)).structuredContent.retryAfter, failed.result.retryAfter);
+  const after = t.mock.method(Date, "now", () => Date.parse(failed.result.retryAfter) + 1);
+  const again = (await request(retry)).structuredContent;
+  assert.equal(again.previous.error, "http_429");
+  assert.equal(again.previous.attempts, 1);
+  assert.equal(deliveries().length, 2);
+  after.mock.restore();
+  for (let i = 0; i < 256; i++) await storage.put("dispatch:other" + i, { expires: started + 600_000 });
+  assert.equal((await request({ ...args, event_id: crypto.randomUUID() })).isError, true);
 });
 
 test("dispatch retries transient delivery failures at most three times and reports the failure", async (t) => {
