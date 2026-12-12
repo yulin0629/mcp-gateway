@@ -16,6 +16,10 @@ class Storage {
   async list(options?: { prefix?: string }) {
     return new Map([...this.map].filter(([k]) => !options?.prefix || k.startsWith(options.prefix)).map(([k, v]) => [k, structuredClone(v)]));
   }
+  async transaction<T>(fn: (storage: Storage) => Promise<T>) {
+    const snapshot = structuredClone(this.map);
+    try { return await fn(this); } catch (error) { this.map = snapshot; throw error; }
+  }
   async getAlarm() { return this.alarmAt; }
   async setAlarm(time: number) { this.alarmAt = time; }
   subs() { return [...this.map.keys()].filter((k) => k.startsWith("sub:")); }
@@ -26,7 +30,7 @@ const SECRET = "whsec_" + btoa("k".repeat(32));
 const echo = (body: any) => Response.json(body.type === "verification" ? { challenge: body.challenge } : {});
 
 // Backends answer with one read-only tool whose text is state.text; everything else is the webhook receiver.
-function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_GRANT: string } = ENV) {
+function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_GRANT: string; DISPATCH_PASSKEY?: string } = ENV) {
   const state = { pairActive: true, text: "v1", hooks: [] as { url: string; redirect: string; body: any; headers: Headers; raw: string }[], receiver: echo as (body: any) => Response | Promise<Response> };
   t.mock.method(globalThis, "fetch", async (input: Request | string, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input, init);
@@ -277,6 +281,18 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   t.diagnostic(JSON.stringify({ isolatedCallback: true, event, issue, started, received }));
 });
 
+test("during passkey enrollment the receiver can renew, but neither approval mode can send", async (t) => {
+  const { post, input, hub, state } = world(t, { ...ENV, DISPATCH_PASSKEY: "pending" });
+  const sub = input("target", { eventName: DISPATCH_EVENT_NAME, args: {} });
+  assert.ok((await post("/subscribe", sub)).result);
+  assert.equal((await post("/subscribe", sub)).result.deliveryStatus.active, true);
+  const job = { sender: "sender", profile: "personal", recipient: sub.id, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  assert.ok((await post("/prepare-card", job)).error);
+  const form = await hub.fetch(new Request("https://event-hub/dispatch", { method: "POST", body: JSON.stringify(job) }));
+  assert.equal(form.status, 404);
+  assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 0);
+});
+
 test("ordinary Chat cannot approve its own link, even with a fabricated form response", { timeout: 15_000 }, async (t) => {
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const id = Buffer.from("owner-key").toString("base64url");
@@ -408,7 +424,68 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   state.receiver = echo;
   const recovered = await confirm(recovery.ticket, assertion(recovery.challenge));
   assert.equal(recovered.result.delivered, true);
-  const used = (await storage.list({ prefix: "dispatch:" })).size;
+  await t.test("an interruption after consent leaves a receipt and never reuses the signature", async (sub) => {
+    const job = { ...args, event_id: crypto.randomUUID() };
+    const card = await prepare(job);
+    const signed = assertion(card.challenge);
+    const outage = sub.mock.method(oauth, "get", () => ({ fetch: async () => new Response(null, { status: 503 }) }));
+    await assert.rejects(confirm(card.ticket, signed), /OAuth state unavailable/);
+    outage.mock.restore();
+    assert.ok((await confirm(card.ticket, signed)).error);
+    const pending = (await request(job)).structuredContent;
+    assert.deepEqual(pending.previous, { attempts: 0, error: "unconfirmed" });
+    assert.notEqual(new URL(pending.approvalUrl).searchParams.get("ticket"), card.ticket);
+  });
+
+  await t.test("a retry expiring before the first POST preserves the last delivery failure", async (sub) => {
+    const job = { ...args, event_id: crypto.randomUUID() };
+    const first = await prepare(job);
+    state.receiver = () => new Response(null, { status: 400 });
+    assert.equal((await confirm(first.ticket, assertion(first.challenge))).result.error, "http_4xx");
+    const retry = await prepare(job);
+    let now = retry.expires - 100;
+    const clock = sub.mock.method(Date, "now", () => now);
+    const put = storage.put.bind(storage);
+    sub.mock.method(storage, "put", async (key: string, value: any) => {
+      if (key.startsWith("dispatch:")) now = retry.expires;
+      await put(key, value);
+    });
+    const count = deliveries().length;
+    const expired = await confirm(retry.ticket, assertion(retry.challenge));
+    clock.mock.restore();
+    assert.equal(expired.result.error, "approval_expired");
+    assert.equal(deliveries().length, count);
+    assert.deepEqual((await request(job)).structuredContent.previous, { attempts: 1, error: "http_4xx" });
+  });
+
+  await t.test("a receiver deadline beyond receipt expiry does not allow early approval", async () => {
+    const job = { ...args, event_id: crypto.randomUUID() };
+    const card = await prepare(job);
+    state.receiver = () => new Response(null, { status: 429, headers: { "Retry-After": "90000" } });
+    const sent = await confirm(card.ticket, assertion(card.challenge));
+    const held = (await request(job)).structuredContent;
+    assert.equal(held.approvalUrl, undefined);
+    assert.ok(Date.parse(held.retryAfter) > Date.now() + 86_400_000);
+    assert.equal(held.retryAfter, sent.result.retryAfter);
+  });
+
+  await t.test("a subscription expiring during approval storage returns no link", async (sub) => {
+    const expires = storage.map.get("sub:" + recipient).expires;
+    const put = storage.put.bind(storage);
+    sub.mock.method(storage, "put", async (key: string, value: any) => {
+      await put(key, value);
+      if (key.startsWith("card:")) sub.mock.method(Date, "now", () => expires);
+    });
+    const result = await request({ ...args, event_id: crypto.randomUUID() });
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent?.approvalUrl, undefined);
+  });
+
+  // Pending approvals under a replaced key must not reserve the entire capacity.
+  for (let i = 0; i < 256; i++) await storage.put("card:rotated" + i, { expires, credential: "old.key", receipt: "old" + i });
+  await prepare({ ...args, event_id: crypto.randomUUID() });
+  const used = new Set([...(await storage.list({ prefix: "dispatch:" })).keys(),
+    ...[...(await storage.list({ prefix: "card:" })).values()].map(card => card.receipt)]).size;
   for (let i = used; i < 255; i++) await storage.put("dispatch:other" + i, { expires: started + 600_000 });
   await prepare({ ...args, event_id: crypto.randomUUID() });
   assert.equal((await request({ ...args, event_id: crypto.randomUUID() })).isError, true);

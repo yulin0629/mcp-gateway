@@ -647,7 +647,8 @@ test("an owner may follow a dispatch link but only submit from the approval page
   const f = setup();
   const path = "/admin/dispatch?ticket=" + crypto.randomUUID();
   const navigation = { ...OWNER, "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate" };
-  const enrollment = await f.send("/admin/dispatch", { headers: navigation });
+  const enrolling = setup({ DISPATCH_PASSKEY: "pending" });
+  const enrollment = await enrolling.send("/admin/dispatch", { headers: navigation });
   assert.equal(enrollment.status, 200);
   assert.match(await enrollment.text(), /建立通行密鑰/);
   assert.match(enrollment.headers.get("Content-Security-Policy")!, /frame-ancestors 'none'/);

@@ -13,7 +13,7 @@ export async function dispatchPage(request: Request, env: UpstreamEnv, html: (bo
   const failure = (message: string, status: number) => new Response(message, { status, headers: {
     "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff",
   } });
-  if (request.method === "GET" && !url.search && env.DISPATCH_PASSKEY === undefined) {
+  if (request.method === "GET" && !url.search && (env.DISPATCH_PASSKEY === undefined || env.DISPATCH_PASSKEY === "pending")) {
     return html(`<h1>設定派工通行密鑰</h1>
       <p>先建立通行密鑰，再由管理者核對並設定公開金鑰。這一步不會派工。</p>
       <button id="enroll">建立通行密鑰</button><p role="status"></p><code id="key"></code>`);

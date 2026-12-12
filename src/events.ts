@@ -289,6 +289,7 @@ function info(sub: Subscription): SubscriptionInfo {
   };
 }
 interface HubStorage {
+  transaction<T>(fn: (store: Pick<HubStorage, "get" | "put" | "delete">) => Promise<T>): Promise<T>;
   get<T>(key: string): Promise<T | undefined>;
   put<T>(key: string, value: T): Promise<void>;
   delete(key: string): Promise<boolean>;
@@ -323,6 +324,11 @@ interface DispatchRecord {
   status: "pending" | "delivered" | "failed";
   attempts: number;
   error?: DeliveryError | "inactive" | "unconfirmed";
+}
+
+function newReceipt(input: DispatchInput, now: number): DispatchRecord {
+  return { eventId: input.event_id, issueId: input.issue_id, recipient: input.recipient, timestamp: new Date(now).toISOString(),
+    expires: now + TTL_MS, status: "pending", attempts: 0 };
 }
 
 async function receiptKey(input: DispatchInput): Promise<string> {
@@ -489,12 +495,12 @@ export class EventHub {
       return { result: { eventId: input.event_id, status: "sending" } };
     }
     for (const [key, card] of pending) {
-      if (card.expires <= Date.now()) {
+      if (card.expires <= Date.now() || card.credential !== pin) {
         await this.storage.delete(key);
         pending.delete(key);
         continue;
       }
-      if (card.credential !== pin || card.sender !== input.sender ||
+      if (card.sender !== input.sender ||
           card.receiver !== sub.principal || card.profile !== input.profile || card.event_id !== input.event_id) continue;
       if (card.issue_id !== input.issue_id || card.recipient !== input.recipient) {
         return { error: { code: INVALID_PARAMS, message: "Dispatch ID reserved for another handoff" } };
@@ -515,9 +521,15 @@ export class EventHub {
     }
     const ticket = crypto.randomUUID();
     const expires = Math.min(sub.expires, stored?.expires ?? Infinity, Date.now() + 300_000);
+    const expired = { error: { code: INVALID_PARAMS, message: "Dispatch confirmation expired" } };
+    if (expires <= Date.now()) return expired;
     const approval: Approval = { ...input, receiver: sub.principal, expires, challenge: webauthn.randomChallenge(), credential: pin, receipt: key };
     await this.schedule(expires);
     await this.storage.put(`card:${ticket}`, approval);
+    if (expires <= Date.now()) {
+      await this.storage.delete(`card:${ticket}`);
+      return expired;
+    }
     return { result: { ticket, expires, previous } };
   }
 
@@ -545,7 +557,16 @@ export class EventHub {
     if (expires <= Date.now() || this.sending.has(receipt)) return denied;
     this.sending.set(receipt, card);
     try {
-      if (!await this.storage.delete(key)) return denied;
+      // Consume the challenge and reserve the event together, even if OAuth or the isolate
+      // fails before dispatch starts. A retry must keep the original handoff and get a fresh signature.
+      const claimed = await this.storage.transaction(async store => {
+        if (expires <= Date.now() || !await store.delete(key)) return false;
+        if (!await store.get(receipt)) {
+          await store.put(receipt, { ...newReceipt(card, Date.now()), status: "failed", error: "unconfirmed" });
+        }
+        return true;
+      });
+      if (!claimed) return denied;
       return await this.dispatch(card);
     } finally {
       this.sending.delete(receipt);
@@ -563,8 +584,7 @@ export class EventHub {
     if (stored && stored.expires <= now) return { error: { code: INVALID_PARAMS, message: "Event replay window expired" } };
     const previous = stored;
     if (previous && (previous.issueId !== input.issue_id || previous.recipient !== input.recipient)) return { error: { code: INVALID_PARAMS, message: "Event ID already used for a different handoff" } };
-    const record: DispatchRecord = previous ?? { eventId: input.event_id, issueId: input.issue_id, recipient: input.recipient, timestamp: new Date(now).toISOString(),
-      expires: now + TTL_MS, status: "pending", attempts: 0 };
+    const record = previous ? { ...previous } : newReceipt(input, now);
     // A confirmed retry of a failed handoff gets a new attempt budget under the same event ID,
     // so a receiver that already has it can still deduplicate.
     // An interrupted last attempt has no acknowledgement. A fresh owner signature
@@ -605,15 +625,20 @@ export class EventHub {
       if (sent.reason === "approval_expired") record.attempts--;
       if (!retryable(sent.reason)) break;
       if (sent.retryAt) {
-        if (sent.retryAt >= record.expires) break;
-        // Kept on a failed record too, so a reopened retry cannot send before the receiver's deadline.
-        record.retryAt = sent.retryAt;
+        // Respect a longer deadline for the entire remaining lifetime of this receipt.
+        record.retryAt = Math.min(sent.retryAt, 8.64e15); // largest representable Date
+        if (record.retryAt >= record.expires) break;
         if (record.attempts < DISPATCH_RETRY_DELAYS_MS.length) {
           await this.storage.put(dedupeKey, record);
           await noteOutcome();
           return receipt();
         }
       }
+    }
+    if (previous && previous.attempts > 0 && record.attempts === (reopened ? 0 : previous.attempts)) {
+      // A reservation can expire while signing. Report this refusal without erasing the last POST outcome.
+      await this.storage.put(dedupeKey, previous);
+      return receipt();
     }
     if (record.status === "pending") record.status = "failed";
     await this.storage.put(dedupeKey, record);

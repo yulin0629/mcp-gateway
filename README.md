@@ -25,13 +25,14 @@ for shell on the owner's machines (see below).
 
 ## Dispatch a Linear issue
 
-**Ordinary Chat, with a pinned passkey.** Before enabling the sender, the owner opens
+**Ordinary Chat, with a pinned passkey.** Set `DISPATCH_PASSKEY` to `pending` during enrollment.
+This blocks both approval modes while keeping subscription renewal available. The owner opens
 `/admin/dispatch` on the gateway through Cloudflare Access and creates an ES256 passkey.
 Pin the exact public value displayed on the owner's device as the Worker binding `DISPATCH_PASSKEY`
 (`credentialId.spki`, both base64url). Verify the value directly with the owner through a trusted channel.
 Only a deployment administrator can set the pin. The page never accepts a new key for the server.
-Use a browser with WebAuthn JSON support. To replace the key, disable the sender first, remove the pin,
-repeat enrollment and pinning, then re-enable the sender.
+Use a browser with WebAuthn JSON support. To replace the key, set the pin to `pending`
+and repeat enrollment and pinning.
 
 **Trusted form clients.** When the binding is absent the original in-chat MCP form applies. This mode
 relies on the authenticated client to enforce the click. Use the pin whenever the sender must be unable to approve its own requests.
