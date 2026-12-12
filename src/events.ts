@@ -190,7 +190,7 @@ export async function sign(key: Uint8Array, id: string, timestamp: string, body:
 
 type DeliveryError = "inactive" | "approval_expired" | "connection_refused" | "timeout" | "http_4xx" | "http_429" | "http_5xx" | "challenge_failed";
 type SigningRotation = { secret: string; until: number };
-async function post(sub: { id: string; url: string; secret: string; rotation?: SigningRotation }, messageId: string, payload: unknown, verify = false, deadline = Infinity, approval?: Approval): Promise<{ ok: true; body: string } | { ok: false; reason: DeliveryError; retryAt?: number }> {
+async function post(sub: { id: string; url: string; secret: string; rotation?: SigningRotation }, messageId: string, payload: unknown, verify = false, deadline = Infinity, stillActive?: () => Promise<boolean>): Promise<{ ok: true; body: string } | { ok: false; reason: DeliveryError; retryAt?: number }> {
   const key = validSecret(sub.secret);
   if (!key || !validCallback(sub.url)) return { ok: false, reason: "connection_refused" };
   const body = JSON.stringify(payload);
@@ -201,7 +201,7 @@ async function post(sub: { id: string; url: string; secret: string; rotation?: S
       const previous = validSecret(sub.rotation.secret);
       if (previous) signatures.push(await sign(previous, messageId, timestamp, body));
     }
-    if (approval?.cancelled) return { ok: false, reason: "inactive" };
+    if (stillActive && !await stillActive().catch(() => false)) return { ok: false, reason: "inactive" };
     if (Date.now() >= deadline) return { ok: false, reason: "approval_expired" };
     const response = await fetch(sub.url, {
       method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000), body,
@@ -308,6 +308,7 @@ interface DispatchInput extends DispatchRequest {
 }
 // Shares the five-minute expiry, cleanup and cap with forms. The suffix is never a valid form UUID.
 const OWNER_PREFIX = "form:owner:";
+type Preparation = { recipient: unknown; cancelled?: boolean };
 interface Approval extends DispatchInput {
   instance?: string;
   cancelled?: boolean;
@@ -368,12 +369,13 @@ export class EventHub {
     const body = await request.json() as Record<string, unknown>;
     if (path === "/subscribe" || path === "/prepare-form" || path === "/authorize-dispatch") {
       const queue = path === "/subscribe" ? "subscriptionQueue" : "approvalQueue";
-      const generation = this.cancellations;
+      const pending: Preparation = { recipient: body.recipient };
+      if (path !== "/subscribe") this.preparing.add(pending);
       const run = this[queue].then(() => {
         if (path === "/subscribe") return this.subscribeNow(body as unknown as SubscribeInput);
-        if (path === "/authorize-dispatch") return this.authorizeDispatch(body, generation);
-        return this.prepare(body as unknown as DispatchInput, "form", generation);
-      });
+        if (path === "/authorize-dispatch") return this.authorizeDispatch(body, pending);
+        return this.prepare(body as unknown as DispatchInput, "form", pending);
+      }).finally(() => this.preparing.delete(pending));
       this[queue] = run.catch(() => undefined);
       return Response.json(await run);
     }
@@ -384,12 +386,16 @@ export class EventHub {
       return Response.json(await this.confirmForm(body as unknown as DispatchInput, body.ticket));
     }
     if (path === "/unsubscribe") {
+      for (const item of this.preparing) if (item.recipient === body.id) item.cancelled = true;
       const removed = await this.storage.delete(`sub:${String(body.id)}`);
-      await this.cancelApprovals(card => card.recipient === body.id);
+      if (removed) await this.cancelApprovals(card => card.recipient === body.id);
       return Response.json({ removed });
     }
     // A grant that was revoked, or moved to another profile, from the admin dashboard: all it subscribed to goes.
     if (path === "/unsubscribe-grant") {
+      if (body.principal === this.env.DISPATCH_SENDER_GRANT || body.principal === this.env.DISPATCH_RECEIVER_GRANT) {
+        for (const item of this.preparing) item.cancelled = true;
+      }
       let removed = 0;
       for (const [key, sub] of await this.storage.list<Subscription>({ prefix: "sub:" })) {
         if (sub.principal === body.principal && await this.storage.delete(key)) removed++;
@@ -412,9 +418,8 @@ export class EventHub {
   // debt: ceiling: one slow receiver delays other subscribes by up to the 10 s fetch timeout;
   // upgrade: per-grant reservations if subscribes ever become frequent.
   private subscriptionQueue: Promise<unknown> = Promise.resolve();
-  // Invalidate preparations awaiting I/O. A concurrent removal can refuse an unrelated
-  // preparation, but never cancels an unrelated approval already issued.
-  private cancellations = 0;
+  // Include queued requests so a removal can cancel them before their first OAuth lookup.
+  private readonly preparing = new Set<Preparation>();
   private approvalQueue: Promise<unknown> = Promise.resolve();
 
   // Covers the gap between consuming an approval and completing the callback. After an
@@ -429,7 +434,8 @@ export class EventHub {
 
   private async subscribeNow(input: SubscribeInput): Promise<Record<string, unknown>> {
     const event = input.eventName ?? EVENT_NAME;
-    if (event === DISPATCH_EVENT_NAME && (input.principal !== this.env.DISPATCH_RECEIVER_GRANT || !await pairRevision(this.env, input.profile))) {
+    const revision = event === DISPATCH_EVENT_NAME ? await pairRevision(this.env, input.profile) : null;
+    if (event === DISPATCH_EVENT_NAME && (input.principal !== this.env.DISPATCH_RECEIVER_GRANT || !revision)) {
       return { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
     }
     const key = `sub:${input.id}`;
@@ -454,6 +460,9 @@ export class EventHub {
         return { error: { code: CALLBACK_ENDPOINT_ERROR, message: "Callback endpoint verification failed", data: { reason: result.ok ? "challenge_failed" : result.reason } } };
       }
       await this.storage.put(verifiedKey, { expires: Date.now() + VERIFIED_MS });
+    }
+    if (revision && revision !== await pairRevision(this.env, input.profile)) {
+      return { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
     }
     if (event === DISPATCH_EVENT_NAME && existing) {
       const current = await this.storage.get<Subscription>(key);
@@ -495,7 +504,6 @@ export class EventHub {
   }
 
   private async cancelApprovals(matches: (card: Approval) => boolean) {
-    this.cancellations++;
     for (const card of this.sending.values()) if (matches(card)) card.cancelled = true;
     for (const [key, card] of await this.storage.list<Approval>({ prefix: "form:" })) {
       if (matches(card)) await this.storage.delete(key);
@@ -503,19 +511,19 @@ export class EventHub {
   }
 
   // Only the Access-gated admin operation reaches this path. Neither identity comes from the request.
-  private async authorizeDispatch(body: unknown, generation: number) {
+  private async authorizeDispatch(body: unknown, preparation: Preparation) {
     const parsed = dispatchToolSchema.safeParse(body);
     if (!parsed.success) return { invalid: true };
     const { recipient, issue_id, event_id } = parsed.data;
     const sub = await this.storage.get<Subscription>(`sub:${recipient}`);
     const sender = this.env.DISPATCH_SENDER_GRANT;
     if (!sub || typeof sender !== "string" || !sender) return { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
-    return this.prepare({ recipient, issue_id: issue_id.toLowerCase(), event_id: event_id.toLowerCase(), sender, profile: sub.profile }, "owner", generation);
+    return this.prepare({ recipient, issue_id: issue_id.toLowerCase(), event_id: event_id.toLowerCase(), sender, profile: sub.profile }, "owner", preparation);
   }
 
-  private async prepare(input: DispatchInput, mode: "owner" | "form", generation: number) {
+  private async prepare(input: DispatchInput, mode: "owner" | "form", preparation: Preparation) {
     const sub = await this.activeRoute(input);
-    if (!sub || generation !== this.cancellations) return { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
+    if (!sub || preparation.cancelled) return { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
     const key = await receiptKey(input);
     const pending = await this.storage.list<Approval>({ prefix: "form:" });
     const stored = await this.storage.get<DispatchRecord>(key);
@@ -573,9 +581,9 @@ export class EventHub {
     const approval: Approval = { ...input, revision: sub.revision, receiver: sub.principal, instance: sub.instance, expires, receipt: key };
     await this.schedule(expires);
     const token = (mode === "owner" ? OWNER_PREFIX : "form:") + ticket;
-    if (generation !== this.cancellations) return expired;
+    if (preparation.cancelled) return expired;
     await this.storage.put(token, approval);
-    if (generation !== this.cancellations || expires <= Date.now()) {
+    if (preparation.cancelled || expires <= Date.now()) {
       await this.storage.delete(token);
       return expired;
     }
@@ -676,15 +684,16 @@ export class EventHub {
       // Reserve this attempt before network I/O. A caller retry after interruption uses the remaining budget.
       record.attempts++;
       await this.storage.put(dedupeKey, record);
-      const sent = await post(target, record.eventId, event, false, deadline, input);
+      const sent = await post(target, record.eventId, event, false, deadline, async () => {
+        // The OAuth revoke may have committed while signing, even if cleanup never reached us.
+        const current = await this.activeRoute(input);
+        return !!current && current.instance === input.instance && current.revision === input.revision && !input.cancelled;
+      });
       if (sent.ok) { record.status = "delivered"; delete record.error; delete record.lastFailure; break; }
       record.error = sent.reason;
       if (sent.reason === "approval_expired" || sent.reason === "inactive") { record.attempts--; break; }
-      else {
-        // The approval can expire or the isolate can stop before the next POST.
-        // Keep the last callback failure separate from the reservation or stop reason.
-        record.lastFailure = { attempts: record.attempts, error: sent.reason };
-      }
+      // Keep the last callback failure separate from the reservation or stop reason.
+      record.lastFailure = { attempts: record.attempts, error: sent.reason };
       if (!retryable(sent.reason)) break;
       if (sent.retryAt) {
         // Respect a longer deadline for the entire remaining lifetime of this receipt.

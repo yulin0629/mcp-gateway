@@ -156,7 +156,7 @@ test("only an Access owner can preauthorize an exact dispatch, without sending i
   assert.equal((await f.api("authorize_dispatch", fields)).status, 409);
 });
 
-test("restoring a sender after failed cleanup never restores an earlier owner approval", async () => {
+for (const role of ["sender", "receiver"]) test(`restoring a ${role} after failed cleanup never restores an earlier owner approval`, async () => {
   const f = setup();
   const { grant } = await f.connect();
   const { grant: receiver } = await f.connect("Receiver");
@@ -165,14 +165,18 @@ test("restoring a sender after failed cleanup never restores an earlier owner ap
   await f.hubStorage.put("sub:" + fields.subscription, subscription(fields.subscription, receiver, { eventName: "dispatch.requested", args: {} }));
   await f.value("authorize_dispatch", fields);
   const hub = f.env.EVENT_HUB;
-  f.env.EVENT_HUB = { get() { throw new Error("unavailable"); } };
-  assert.deepEqual(await f.value("revoke_connector", { grant }), { revoked: grant });
+  const revoked = role === "sender" ? grant : receiver;
+  f.env.EVENT_HUB = { ...hub, get() { throw new Error("unavailable"); } };
+  assert.deepEqual(await f.value("revoke_connector", { grant: revoked }), { revoked });
+  assert.equal((await f.hubStorage.list({ prefix: "form:" })).size, 1);
   f.env.EVENT_HUB = hub;
-  await f.value("restore_connector", { grant });
+  await f.value("restore_connector", { grant: revoked });
   const response = await hub.get().fetch("https://event-hub/authorized-dispatch", { method: "POST", body: JSON.stringify({
     sender: grant, profile: "personal", recipient: fields.subscription, issue_id: fields.issue_id, event_id: fields.event_id,
   }) });
-  assert.ok((await response.json()).error, "the former approval must not start a webhook");
+  assert.equal((await response.json()).error.message, "Dispatch route is unavailable");
+  assert.equal((await f.hubStorage.get<Json>("sub:" + fields.subscription))?.lastError, undefined);
+  assert.equal((await f.value("authorize_dispatch", fields)).status, "authorized");
 });
 
 test("the gate: only the owner's Access login, from the dashboard's own origin, reaches any /admin path", async () => {

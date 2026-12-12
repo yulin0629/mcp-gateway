@@ -30,7 +30,7 @@ const echo = (body: any) => Response.json(body.type === "verification" ? { chall
 
 // Backends answer with one read-only tool whose text is state.text; everything else is the webhook receiver.
 function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_GRANT: string } = ENV) {
-  const state = { pairActive: true, text: "v1", hooks: [] as { url: string; redirect: string; body: any; headers: Headers; raw: string }[], receiver: echo as (body: any) => Response | Promise<Response> };
+  const state = { revision: "0.0", pairActive: true, text: "v1", hooks: [] as { url: string; redirect: string; body: any; headers: Headers; raw: string }[], receiver: echo as (body: any) => Response | Promise<Response> };
   t.mock.method(globalThis, "fetch", async (input: Request | string, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input, init);
     const raw = await request.text();
@@ -48,7 +48,7 @@ function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_G
     fetch: async (url: string, init?: RequestInit) => {
       if (!url.endsWith("/internal/dispatch-access")) return new Response(null, { status: 404 });
       const pair = JSON.parse(String(init?.body));
-      return new Response(null, { headers: { "Dispatch-Revision": "0.0" }, status: state.pairActive && pair.sender === env.DISPATCH_SENDER_GRANT && pair.receiver === env.DISPATCH_RECEIVER_GRANT &&
+      return new Response(null, { headers: { "Dispatch-Revision": state.revision }, status: state.pairActive && pair.sender === env.DISPATCH_SENDER_GRANT && pair.receiver === env.DISPATCH_RECEIVER_GRANT &&
         pair.profile === "personal" ? 204 : 403 });
     },
   }) };
@@ -443,7 +443,7 @@ test("a delayed signing key challenge cannot undo removal", async (t) => {
   assert.equal(storage.subs().length, 0);
 });
 
-test("cancellation during signing stops the reserved POST", async (t) => {
+for (const change of ["cancel", "revoke", "restore"]) test(`${change} during signing stops the reserved POST`, async (t) => {
   const { input, send, state } = world(t);
   const recipient = "sub_111111111111111111111111";
   await send("/subscribe", input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} }));
@@ -451,13 +451,41 @@ test("cancellation during signing stops the reserved POST", async (t) => {
   assert.ok((await send("/authorize-dispatch", fields)).result);
   const sign = crypto.subtle.sign.bind(crypto.subtle);
   t.mock.method(crypto.subtle, "sign", async (...args) => {
-    await send("/unsubscribe-grant", { principal: "sender" });
+    if (change === "cancel") await send("/unsubscribe-grant", { principal: "sender" });
+    if (change === "revoke") state.pairActive = false;
+    if (change === "restore") state.revision = "1.0";
     return sign(...args);
   });
   const outcome = await send("/authorized-dispatch", { ...fields, sender: "sender", profile: "personal" });
   assert.equal(outcome.result.error, "inactive");
   assert.equal(outcome.result.attempts, 0);
   assert.equal(state.hooks.filter(h => h.body.eventId).length, 0);
+});
+
+test("revocation while verifying a new callback rejects the subscription", async (t) => {
+  const { input, state, send, storage } = world(t);
+  state.receiver = async body => {
+    state.revision = "0.1";
+    return echo(body);
+  };
+  const created = await send("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  assert.ok(created.error);
+  assert.deepEqual(storage.subs(), []);
+});
+
+test("unsubscribing an unrelated watch cannot interrupt a dispatch approval", async (t) => {
+  const { input, send, oauth } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  await send("/subscribe", input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  await send("/subscribe", input("other", { principal: "elsewhere" }));
+  const fetch = oauth.get().fetch;
+  t.mock.method(oauth, "get", () => ({ fetch: async (url: string, init: RequestInit) => {
+    const before = await fetch(url, init);
+    await send("/unsubscribe", { id: "other" });
+    return before;
+  } }));
+  const approval = await send("/authorize-dispatch", { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
+  assert.equal(approval.result.status, "authorized");
 });
 
 test("a deployment retaining the retired binding allows renewal but never offers a form", async (t) => {
