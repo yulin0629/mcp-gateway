@@ -35,7 +35,8 @@ Use a browser with WebAuthn JSON support. To replace the key, set the pin to `pe
 and repeat enrollment and pinning.
 
 **Trusted form clients.** When the binding is absent the original in-chat MCP form applies. This mode
-relies on the authenticated client to enforce the click. Use the pin whenever the sender must be unable to approve its own requests.
+relies on the authenticated client to enforce the click. Each form uses a single-use ticket valid for at most
+five minutes. Request a new form to retry a failed delivery. Use the pin whenever the sender must be unable to approve its own requests.
 Removing the pin restores this mode, so disable pairing before removing it.
 
 Dispatch is disabled by default. After owner approval, set the Worker variables `DISPATCH_SENDER_GRANT`

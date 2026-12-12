@@ -54,8 +54,14 @@ function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_G
     },
   }) };
   const hub = new EventHub({ storage }, { ...ENV, ...env, EVENT_HUB: {}, OAUTH_STATE: oauth });
-  const post = async (path: string, body: unknown) =>
+  const send = async (path: string, body: unknown) =>
     (await hub.fetch(new Request(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) }))).json() as Promise<any>;
+  const post = async (path: string, body: any) => {
+    if (path !== "/dispatch") return send(path, body);
+    const prepared = await send("/prepare-card", body);
+    if (!prepared.result?.ticket) return prepared;
+    return send(path, { ...body, ticket: prepared.result.ticket });
+  };
   const input = (id: string, over: Record<string, unknown> = {}) => ({
     id, principal: "p1", profile: "personal", url: "https://receiver.example.com/hook", secret: SECRET, hash: "stale", ttlMs: null,
     args: { server: "fxtwitter", tool: "get_post", arguments: { url: "u" }, interval_minutes: 5 }, ...over,
@@ -279,13 +285,30 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   assert.equal(deliveries[0].body.eventId, event);
   assert.deepEqual(deliveries[0].body.data, { issue_id: issue });
   t.diagnostic(JSON.stringify({ isolatedCallback: true, event, issue, started, received }));
+
+  const retryId = crypto.randomUUID();
+  const retry = async (answer?: Record<string, unknown>) => dispatch(answer, issue, retryId);
+  const retryKey = Object.keys((await retry()).inputRequests)[0];
+  const approved = { [retryKey]: { action: "accept", content: { approve: true } } };
+  state.receiver = () => new Response(null, { status: 400 });
+  assert.equal((await retry(approved)).isError, true);
+  state.receiver = echo;
+  assert.equal((await retry(approved)).isError, true, "a failed delivery does not make the approval reusable");
+  assert.equal(state.hooks.filter(h => h.body.eventId === retryId).length, 1);
+  const fresh = Object.keys((await retry()).inputRequests)[0];
+  assert.notEqual(fresh, retryKey);
+  assert.equal(JSON.parse((await retry({ [fresh]: approved[retryKey] })).content[0].text).delivered, true);
 });
 
 test("during passkey enrollment the receiver can renew, but neither approval mode can send", async (t) => {
-  const { post, input, hub, state } = world(t, { ...ENV, DISPATCH_PASSKEY: "pending" });
+  const { post, input, hub, state, storage } = world(t, { ...ENV, DISPATCH_PASSKEY: "pending" });
   const sub = input("target", { eventName: DISPATCH_EVENT_NAME, args: {} });
   assert.ok((await post("/subscribe", sub)).result);
+  const before = storage.map.get("sub:" + sub.id).expires;
+  const now = Date.now() + 60_000;
+  t.mock.method(Date, "now", () => now);
   assert.equal((await post("/subscribe", sub)).result.deliveryStatus.active, true);
+  assert.ok(storage.map.get("sub:" + sub.id).expires > before);
   const job = { sender: "sender", profile: "personal", recipient: sub.id, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
   assert.ok((await post("/prepare-card", job)).error);
   const form = await hub.fetch(new Request("https://event-hub/dispatch", { method: "POST", body: JSON.stringify(job) }));
@@ -485,7 +508,7 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   for (let i = 0; i < 256; i++) await storage.put("card:rotated" + i, { expires, credential: "old.key", receipt: "old" + i });
   await prepare({ ...args, event_id: crypto.randomUUID() });
   const used = new Set([...(await storage.list({ prefix: "dispatch:" })).keys(),
-    ...[...(await storage.list({ prefix: "card:" })).values()].map(card => card.receipt)]).size;
+    ...[...(await storage.list({ prefix: "card:" })).values()].filter(card => card.credential === pin && card.expires > Date.now()).map(card => card.receipt)]).size;
   for (let i = used; i < 255; i++) await storage.put("dispatch:other" + i, { expires: started + 600_000 });
   await prepare({ ...args, event_id: crypto.randomUUID() });
   assert.equal((await request({ ...args, event_id: crypto.randomUUID() })).isError, true);
@@ -513,13 +536,31 @@ test("dispatch retries transient delivery failures at most three times and repor
   assert.equal(state.hooks.length, before + 4);
 });
 
+test("a retry cannot start after the receipt expires", async (t) => {
+  const { state, storage, post, input } = world(t);
+  await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  const job = { sender: "sender", profile: "personal", recipient: "target", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  const key = "dispatch:" + createHash("sha256").update(JSON.stringify([job.sender, job.event_id])).digest("base64url");
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  await storage.put(key, { eventId: job.event_id, issueId: job.issue_id, recipient: job.recipient, expires: now + 100,
+    timestamp: new Date().toISOString(), status: "failed", attempts: 1, error: "http_5xx" });
+  state.receiver = () => { now += 200; return new Response(null, { status: 503 }); };
+  await post("/dispatch", job);
+  assert.equal(state.hooks.filter(h => h.body.eventId === job.event_id).length, 1);
+});
+
 test("trusted forms can recover an interrupted final attempt under the same event ID", async (t) => {
   const { state, storage, post, input } = world(t);
   await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
   const job = { sender: "sender", profile: "personal", recipient: "target", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
   const key = "dispatch:" + createHash("sha256").update(JSON.stringify([job.sender, job.event_id])).digest("base64url");
-  await storage.put(key, { eventId: job.event_id, issueId: job.issue_id, recipient: job.recipient, expires: Date.now() + 60_000,
-    timestamp: new Date().toISOString(), status: "pending", attempts: 3, error: "unconfirmed" });
+  const receipt = { eventId: job.event_id, issueId: job.issue_id, recipient: job.recipient, expires: Date.now() + 60_000,
+    timestamp: new Date().toISOString(), attempts: 3 };
+  await storage.put(key, { ...receipt, status: "delivered" });
+  assert.equal((await post("/dispatch", job)).result.duplicate, true);
+  assert.equal(state.hooks.filter(h => h.body.eventId === job.event_id).length, 0);
+  await storage.put(key, { ...receipt, status: "pending", error: "unconfirmed" });
   assert.equal((await post("/dispatch", job)).result.delivered, true);
   assert.equal(state.hooks.filter(h => h.body.eventId === job.event_id).length, 1);
 });
@@ -535,7 +576,7 @@ test("a retry deadline on the last attempt still holds back a retry of the faile
   assert.equal(failed.attempts, 3);
   assert.ok(Date.parse(failed.retryAfter) > Date.now());
   const early = (await post("/dispatch", req)).result;
-  assert.equal(early.duplicate, true);
+  assert.equal(early.retryAfter, failed.retryAfter);
   assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 3);
 });
 

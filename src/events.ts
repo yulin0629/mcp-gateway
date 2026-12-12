@@ -369,7 +369,7 @@ export class EventHub {
     }
     if (path === "/view-card" || path === "/confirm-card") return Response.json(await this.card(body, path === "/confirm-card"));
     if (path === "/dispatch" && this.env.DISPATCH_PASSKEY === undefined) {
-      return Response.json(await this.dispatch(body as unknown as DispatchInput));
+      return Response.json(await this.confirmForm(body as unknown as DispatchInput, body.ticket));
     }
     if (path === "/unsubscribe") {
       return Response.json({ removed: await this.storage.delete(`sub:${String(body.id)}`) });
@@ -400,10 +400,10 @@ export class EventHub {
   private approvalQueue: Promise<unknown> = Promise.resolve();
 
   // Covers the gap between consuming an approval and completing the callback. After an
-  // isolate restart the durable attempt record controls recovery under a fresh signature.
+  // isolate restart the durable attempt record controls recovery under a fresh confirmation.
   private readonly sending = new Map<string, Approval>();
   private dispatchQueue: Promise<unknown> = Promise.resolve();
-  private dispatch(input: DispatchInput | Approval): Promise<Record<string, unknown>> {
+  private dispatch(input: Approval): Promise<Record<string, unknown>> {
     const run = this.dispatchQueue.then(() => this.dispatchNow(input));
     this.dispatchQueue = run.catch(() => undefined);
     return run;
@@ -468,9 +468,10 @@ export class EventHub {
   }
 
   private async prepareCard(input: DispatchInput) {
-    const pin = this.env.DISPATCH_PASSKEY;
+    // Empty credentials identify native forms only when this deployment has no pin.
+    const { DISPATCH_PASSKEY: pin = "" } = this.env;
     const sub = await this.activeRoute(input);
-    if (typeof pin !== "string" || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(pin) || !sub) {
+    if (!sub || typeof pin !== "string" || (this.env.DISPATCH_PASSKEY !== undefined && !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(pin))) {
       return { error: { code: INVALID_PARAMS, message: "Dispatch route or passkey is unavailable" } };
     }
     const key = await receiptKey(input);
@@ -539,7 +540,7 @@ export class EventHub {
     if (!z.uuid().safeParse(body.ticket).success) return denied;
     const key = `card:${body.ticket}`;
     const card = await this.storage.get<Approval>(key);
-    if (!card || card.receiver !== this.env.DISPATCH_RECEIVER_GRANT || card.credential !== this.env.DISPATCH_PASSKEY ||
+    if (!card?.credential || card.receiver !== this.env.DISPATCH_RECEIVER_GRANT || card.credential !== this.env.DISPATCH_PASSKEY ||
         card.expires <= Date.now()) return denied;
     const [id, publicKey] = card.credential.split(".");
     const { recipient, issue_id, event_id, challenge, expires } = card;
@@ -553,12 +554,35 @@ export class EventHub {
       await webauthn.verifyAuthentication(assertion.data, { id, publicKey, algorithm: "ES256", transports: [] },
         { origin: ISSUER, challenge, userVerified: true });
     } catch { return denied; }
-    const receipt = card.receipt;
+    return this.consume(key, card);
+  }
+
+  private async confirmForm(input: DispatchInput, ticket: unknown) {
+    const denied = { error: { code: INVALID_PARAMS, message: "Dispatch form unavailable or already used" } };
+    if (!z.uuid().safeParse(ticket).success) return denied;
+    const key = `card:${ticket}`;
+    const card = await this.storage.get<Approval>(key);
+    if (!card) {
+      // A replay can read a successful receipt but can never reopen a failed attempt.
+      const record = await this.storage.get<DispatchRecord>(await receiptKey(input));
+      if (record?.status !== "delivered" || record.expires <= Date.now() || record.issueId !== input.issue_id ||
+          record.recipient !== input.recipient || !await this.activeRoute(input)) return denied;
+      return { result: { eventId: record.eventId, delivered: true, duplicate: true, attempts: record.attempts } };
+    }
+    if (card.credential !== "" || card.receiver !== this.env.DISPATCH_RECEIVER_GRANT ||
+        card.sender !== input.sender || card.profile !== input.profile || card.recipient !== input.recipient ||
+        card.issue_id !== input.issue_id || card.event_id !== input.event_id) return denied;
+    return this.consume(key, card);
+  }
+
+  private async consume(key: string, card: Approval) {
+    const denied = { error: { code: INVALID_PARAMS, message: "Dispatch confirmation unavailable or expired" } };
+    const { receipt, expires } = card;
     if (expires <= Date.now() || this.sending.has(receipt)) return denied;
     this.sending.set(receipt, card);
     try {
       // Consume the challenge and reserve the event together, even if OAuth or the isolate
-      // fails before dispatch starts. A retry must keep the original handoff and get a fresh signature.
+      // fails before dispatch starts. A retry must keep the original handoff and get a fresh confirmation.
       const claimed = await this.storage.transaction(async store => {
         if (expires <= Date.now() || !await store.delete(key)) return false;
         if (!await store.get(receipt)) {
@@ -573,32 +597,26 @@ export class EventHub {
     }
   }
 
-  private async dispatchNow(input: DispatchInput | Approval): Promise<Record<string, unknown>> {
+  private async dispatchNow(input: Approval): Promise<Record<string, unknown>> {
     const now = Date.now();
     const denied = { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
-    if (!await this.activeRoute(input) || ("expires" in input && input.expires <= Date.now())) return denied;
+    if (!await this.activeRoute(input) || input.expires <= Date.now()) return denied;
     const key = `sub:${input.recipient}`;
-    const dedupeKey = await receiptKey(input);
-    const stored = await this.storage.get<DispatchRecord>(dedupeKey);
-    // Do not replace an expired row while an alarm could still be removing its snapshot.
-    if (stored && stored.expires <= now) return { error: { code: INVALID_PARAMS, message: "Event replay window expired" } };
-    const previous = stored;
-    if (previous && (previous.issueId !== input.issue_id || previous.recipient !== input.recipient)) return { error: { code: INVALID_PARAMS, message: "Event ID already used for a different handoff" } };
-    const record = previous ? { ...previous } : newReceipt(input, now);
+    const dedupeKey = input.receipt;
+    const previous = await this.storage.get<DispatchRecord>(dedupeKey);
+    if (!previous || previous.expires <= Date.now() || previous.issueId !== input.issue_id || previous.recipient !== input.recipient) return denied;
+    const record = { ...previous };
     // A confirmed retry of a failed handoff gets a new attempt budget under the same event ID,
     // so a receiver that already has it can still deduplicate.
-    // An interrupted last attempt has no acknowledgement. A fresh owner signature
+    // An interrupted last attempt has no acknowledgement. A fresh confirmation
     // permits a retry with the original event ID, just as for a recorded failure.
     const interrupted = record.status === "pending" && record.attempts >= DISPATCH_RETRY_DELAYS_MS.length;
     const reopened = (record.status === "failed" || interrupted) && !(record.retryAt && record.retryAt > now);
     if (reopened) { record.status = "pending"; record.attempts = 0; delete record.error; }
-    const receipt = () => ({ result: { eventId: record.eventId, delivered: record.status === "delivered", duplicate: !!previous && !reopened,
+    const receipt = () => ({ result: { eventId: record.eventId, delivered: record.status === "delivered", duplicate: !reopened,
       attempts: record.attempts, ...(record.retryAt ? { retryAfter: new Date(record.retryAt).toISOString() } : {}), ...(record.error ? { error: record.error } : {}) } });
     if (record.status !== "pending" || (record.retryAt && record.retryAt > now)) return receipt();
     delete record.retryAt;
-    if (!previous && (await this.storage.list({ prefix: "dispatch:" })).size >= MAX_DISPATCH_RECEIPTS) {
-      return { error: { code: INVALID_PARAMS, message: "Dispatch receipt limit reached; try after expiry" } };
-    }
     await this.schedule(record.expires);
     const event = { eventId: record.eventId, name: DISPATCH_EVENT_NAME, timestamp: record.timestamp, data: { issue_id: record.issueId }, cursor: null };
     const noteOutcome = async () => {
@@ -609,7 +627,7 @@ export class EventHub {
         : { lastError: record.error, failedSince: current.failedSince ?? new Date().toISOString() };
       await this.storage.put(key, { ...current, ...patch });
     };
-    const deadline = "expires" in input ? input.expires : Infinity;
+    const deadline = Math.min(record.expires, input.expires);
     record.error = "unconfirmed";
     while (record.attempts < DISPATCH_RETRY_DELAYS_MS.length) {
       await wait(DISPATCH_RETRY_DELAYS_MS[record.attempts]);
@@ -635,7 +653,7 @@ export class EventHub {
         }
       }
     }
-    if (previous && previous.attempts > 0 && (record.error === "approval_expired" || record.error === "inactive") &&
+    if (previous.attempts > 0 && (record.error === "approval_expired" || record.error === "inactive") &&
         record.attempts === (reopened ? 0 : previous.attempts)) {
       // A reservation can expire while signing. Report this refusal without erasing the last POST outcome.
       await this.storage.put(dedupeKey, previous);
@@ -710,7 +728,7 @@ export async function hub(env: HubEnv, path: string, body: unknown): Promise<Rec
 
 // ---- MCP methods ------------------------------------------------------------------------------
 
-export async function requestDispatch(env: UpstreamEnv, principal: Principal, input: DispatchRequest, path: "/dispatch" | "/prepare-card" = "/dispatch"): Promise<Record<string, unknown>> {
+export async function requestDispatch(env: UpstreamEnv, principal: Principal, input: DispatchRequest & { ticket?: string }, path: "/dispatch" | "/prepare-card"): Promise<Record<string, unknown>> {
   const answer = await hub(env as HubEnv, path, { ...input, sender: principal.id, profile: principal.profile });
   if (answer.error) {
     const error = answer.error as { code: number; message: string; data?: unknown };

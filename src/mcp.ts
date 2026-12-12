@@ -5,7 +5,7 @@ import { z } from "zod";
 import { visible } from "./backends.ts";
 import type { Backend } from "./backends.ts";
 import { dispatchRole, dispatchToolSchema, requestDispatch, registerEvents } from "./events.ts";
-import { digest, ISSUER } from "./oauth.ts";
+import { ISSUER } from "./oauth.ts";
 import type { Principal } from "./oauth.ts";
 import { UpstreamError, callTool, configured, listTools } from "./upstream.ts";
 import type { UpstreamEnv, UpstreamTool } from "./upstream.ts";
@@ -189,47 +189,44 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
   if (canDispatch) {
     server.registerTool("request_dispatch", dispatchConfig, async ({ recipient, issue_id, event_id }, ctx) => {
       const handoff = { recipient, issue_id: issue_id.toLowerCase(), event_id: event_id.toLowerCase() };
-      // The server selects the approval mode. A client cannot downgrade a pinned route by
-      // claiming form support or responding to an old elicitation.
-      if (env.DISPATCH_PASSKEY !== undefined) {
-        if (ctx.mcpReq.inputResponses) return text("Use the owner approval link for this dispatch.", true);
-        let result;
-        try { result = await requestDispatch(env, principal, handoff, "/prepare-card"); }
-        catch (err) {
-          return text(err instanceof ProtocolError && err.code === -32602 ? err.message : "Dispatch unavailable.", true);
-        }
-        if (result.status === "sending" || typeof result.delivered === "boolean") {
-          return { ...text(JSON.stringify(result), result.delivered === false), structuredContent: result };
-        }
-        if (!z.uuid().safeParse(result.ticket).success) return text("Invalid approval link.", true);
-        const approvalUrl = `${ISSUER}/admin/dispatch?ticket=${result.ticket}`;
-        const status = result.previous ? `上次未確認送達，重試需要重新核准。${JSON.stringify(result.previous)}` : "等待核准。";
-        return {
-          ...text(`${status}請在連結到期前核對收件者與工單，再用通行密鑰確認。\n${approvalUrl}`),
-          structuredContent: { status: "pending", approvalUrl, expires: result.expires, previous: result.previous, ...handoff },
-        };
-      }
-      const slot = Math.floor(Date.now() / 300_000);
-      const confirmationKey = (window: number) => digest(JSON.stringify([principal.id, handoff, window]));
-      const approval = await confirmationKey(slot);
       const responses = ctx.mcpReq.inputResponses;
-      if (!responses) {
-        return inputRequired({ inputRequests: { [approval]: inputRequired.elicit({
+      const pinned = env.DISPATCH_PASSKEY !== undefined;
+      if (pinned && responses) return text("Use the owner approval link for this dispatch.", true);
+      if (!pinned && !z.object({ "io.modelcontextprotocol/clientCapabilities": z.object({
+        elicitation: z.object({ form: z.object({}) }),
+      }) }).safeParse(ctx.mcpReq.envelope).success) return text("Dispatch requires form support.", true);
+
+      let result;
+      try {
+        if (responses) {
+          const [ticket, extra] = Object.keys(responses);
+          if (extra !== undefined || !z.uuid().safeParse(ticket).success || acceptedContent(responses, ticket)?.approve !== true) {
+            return text("Dispatch was not confirmed.", true);
+          }
+          result = await requestDispatch(env, principal, { ...handoff, ticket }, "/dispatch");
+        } else {
+          result = await requestDispatch(env, principal, handoff, "/prepare-card");
+        }
+      } catch (err) {
+        return text(err instanceof ProtocolError && err.code === -32602 ? err.message : "Dispatch unavailable.", true);
+      }
+      if (result.status === "sending" || typeof result.delivered === "boolean") {
+        return { ...text(JSON.stringify(result), result.delivered === false), structuredContent: result };
+      }
+      const ticket = z.uuid().safeParse(result.ticket);
+      if (!ticket.success) return text("Invalid dispatch approval.", true);
+      if (!pinned) {
+        return inputRequired({ inputRequests: { [ticket.data]: inputRequired.elicit({
           message: `Send Linear issue ${handoff.issue_id} to subscription ${recipient}? Dispatch ID: ${handoff.event_id}`,
           requestedSchema: z.object({ approve: z.boolean().describe("Approve this single dispatch") }),
         }) } });
       }
-      if (acceptedContent(responses, approval)?.approve !== true &&
-          acceptedContent(responses, await confirmationKey(slot - 1))?.approve !== true) {
-        return text("Dispatch was not confirmed for these arguments within the approval window.", true);
-      }
-      try {
-        const result = await requestDispatch(env, principal, handoff);
-        return text(JSON.stringify(result), result.delivered !== true);
-      } catch (err) {
-        if (err instanceof Error) return text(err.message, true);
-        throw err;
-      }
+      const approvalUrl = `${ISSUER}/admin/dispatch?ticket=${ticket.data}`;
+      const status = result.previous ? `上次未確認送達，重試需要重新核准。${JSON.stringify(result.previous)}` : "等待核准。";
+      return {
+        ...text(`${status}請在連結到期前核對收件者與工單，再用通行密鑰確認。\n${approvalUrl}`),
+        structuredContent: { status: "pending", approvalUrl, expires: result.expires, previous: result.previous, ...handoff },
+      };
     });
   }
 
