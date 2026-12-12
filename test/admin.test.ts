@@ -264,6 +264,23 @@ test("connectors: listed with product, times and expiry; label and profile chang
   assert.equal((await f.api("set_connector", { grant: a.grant, label: "too late" })).status, 409);
   assert.equal((await f.api("revoke_connector", { grant: a.grant })).status, 200, "revoking twice is safe");
   assert.equal((await f.api("revoke_connector", { grant: "A".repeat(43) })).status, 404);
+
+  assert.equal((await f.value("restore_connector", { grant: a.grant }) as Json).revoked, false);
+  assert.equal((await f.verify(refreshed.access_token)).status, 200, "the tokens of a restored connector work again");
+  assert.equal((await f.api("restore_connector", { grant: a.grant })).status, 200, "restoring twice is safe");
+  assert.equal((await f.api("restore_connector", { grant: "A".repeat(43) })).status, 404);
+  assert.equal((await f.api("restore_connector", { grant: "short" })).status, 400);
+
+  // Only the owner's own revoke is undone: a replayed refresh token and the client's revocation are not.
+  const replayed = await f.connect("ChatGPT", "work");
+  const body = { grant_type: "refresh_token", client_id: replayed.client, refresh_token: replayed.refresh_token, resource: RESOURCE };
+  assert.equal((await f.post("/oauth/token", body)).status, 200);
+  assert.equal((await f.post("/oauth/token", body)).status, 400, "the replay revokes the grant");
+  assert.equal((await f.api("restore_connector", { grant: replayed.grant })).status, 409);
+  const left = await f.connect("ChatGPT", "work");
+  await f.post("/oauth/revoke", { client_id: left.client, token: left.refresh_token });
+  assert.equal((await f.api("restore_connector", { grant: left.grant })).status, 409);
+  assert.equal((await f.verify(left.access_token)).status, 401);
 });
 
 test("the page's form and the script's JSON are one operation: same change, same refusal", async () => {

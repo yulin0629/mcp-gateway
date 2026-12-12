@@ -14,10 +14,14 @@ export interface Backend {
   urlEnv?: string;
   /** Service binding name (same Cloudflare account); workers.dev to workers.dev fetches are blocked otherwise. */
   binding?: string;
+  /** A built-in DevSpace server: the call log records open_workspace's path and mode for it. */
+  devspace?: true;
   /** Worker secret holding the backend's Bearer token. A backend without its secret is reported as not configured. */
   tokenEnv?: string;
   /** The Bearer token itself, for a registered backend (kept in the OAuthState Durable Object). */
   token?: string;
+  /** Answered inside the gateway (src/worklog.ts): there is no server to call, so it needs no url or token. */
+  local?: true;
   /** Profiles that may reach this backend. The "all" profile reaches every backend. */
   profiles: string[];
   /** Extra guidance written into the backend's skill. */
@@ -43,6 +47,7 @@ function devspace(id: string, machine: string, env: string): Backend {
     summary: `Read, edit and run shell commands in project folders on the owner's ${machine}.`,
     urlEnv: `${env}_URL`,
     tokenEnv: `${env}_TOKEN`,
+    devspace: true,
     profiles: ["machines"],
     notes: "Call open_workspace once per project folder and reuse its workspace_id. A workspace_id belongs to this machine only. "
       + "Follow what open_workspace returns: before working under a path it lists in available_agents_files, read that file; "
@@ -109,7 +114,7 @@ export const BACKENDS: Backend[] = [
   {
     id: "agentmemory",
     title: "Agent Memory",
-    summary: "Recall the owner's cross-session agent memory: sessions, timeline, file history, lessons. One write tool saves a lesson.",
+    summary: "Recall the owner's cross-session agent memory: sessions, timeline, file history, lessons. Two write tools save a lesson or a memory (fact, preference, pattern, architecture, bug, workflow); a near-duplicate memory becomes a new version of the old one; nothing edits or deletes.",
     urlEnv: "AGENTMEMORY_URL",
     tokenEnv: "AGENTMEMORY_TOKEN",
     profiles: ["personal"],
@@ -128,6 +133,16 @@ export const BACKENDS: Backend[] = [
     // Company project data: only grants approved with the work or all profile reach it.
     profiles: ["work"],
     notes: "AssignedTo takes the Entra unique name, not the company mail address. Call list_iterations to get iteration paths in the form WIQL accepts.",
+  },
+  {
+    id: "worklog",
+    title: "Work Log",
+    summary: "Report what this conversation did to the owner's agent board: one short report when work is done or starts waiting for the owner.",
+    local: true,
+    // Every grant may report, whatever else it reaches.
+    profiles: PROFILES.filter((profile) => profile !== "all"),
+    notes: "Use the same conversation text in every report from one conversation: the board keeps one card per conversation text.",
+    watchable: false,
   },
 ];
 

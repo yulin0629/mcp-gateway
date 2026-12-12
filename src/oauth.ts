@@ -47,6 +47,8 @@ interface Code extends Flow { generation: string; profile: string }
 // tag: the chat product, from the callback this grant was issued through (a client may register several).
 interface Family extends Expiring {
   client: string; generation: string; revoked: boolean; resource: string; scope: string; profile: string; tag?: string;
+  /** Who revoked it. Only an owner's revoke can be restored; absent on grants revoked before this field existed. */
+  revokedBy?: "owner" | "replay" | "client";
   /** The family's last possible moment (approval + LIFETIME_MS); absent on grants made before it existed. */
   ends?: number;
   /** When the grant was approved (its code was exchanged); absent on grants made before it existed. */
@@ -126,7 +128,7 @@ function allowedRedirect(value: unknown): value is string {
     // Gemini: user-bound callbacks on Google's production, sandbox and test redirect hosts, /r/ and /a/.
     /^https:\/\/oauth-redirect(-sandbox|-test)?\.googleusercontent\.com\/[ra]\/[A-Za-z0-9_-]+$/.test(value);
 }
-// The chat product behind a grant, from its registered callback; agentmemory tags saved lessons with it.
+// The chat product behind a grant, from its registered callback; agentmemory records it on saved lessons and memories.
 export function clientTag(redirect: string | undefined): string | undefined {
   const host = redirect ? new URL(redirect).hostname : "";
   if (host === "claude.ai" || host === "claude.com") return "claude-web";
@@ -173,7 +175,7 @@ export async function loadRegistered(env: AuthEnv): Promise<void> {
 /** Tests only: load the registry again on the next request. */
 export function resetRegistry(): void { registryLoaded = 0; setRegistered([]); }
 
-export interface Principal { id: string; profile: string; client?: string }
+export interface Principal { id: string; profile: string; client?: string; label?: string }
 export async function authenticate(request: Request, env: AuthEnv, resource = RESOURCE): Promise<Principal | null> {
   const match = /^Bearer\s+(\S+)$/i.exec(request.headers.get("Authorization")?.trim() ?? "");
   // Credentials in query strings are deliberately rejected. Every credential is an OAuth access token.
@@ -255,7 +257,7 @@ export class OAuthState {
       if (!valid) return new Response(null, { status: 401 });
       // Families issued before tags were stored fall back to the first registered callback.
       const client = family.tag ?? clientTag((await this.storage.get<Client>(`client:${family.client}`))?.redirects[0]);
-      return json({ id: token.family, profile: family.profile, client } satisfies Principal);
+      return json({ id: token.family, profile: family.profile, client, ...(family.label ? { label: family.label } : {}) } satisfies Principal);
     }
     if (path === "/internal/dispatch-access" && request.method === "POST") {
       const pair = await request.json() as { sender: string; receiver: string; profile: string };
@@ -308,8 +310,20 @@ export class OAuthState {
       (body.token_endpoint_auth_method !== undefined && body.token_endpoint_auth_method !== "none") ||
       (body.grant_types !== undefined && (!Array.isArray(body.grant_types) || !body.grant_types.every((g) => g === "authorization_code" || g === "refresh_token"))) ||
       (body.response_types !== undefined && (!Array.isArray(body.response_types) || body.response_types.length !== 1 || body.response_types[0] !== "code"))) {
-      // A registration request carries no secret; the log is how a new client's callback is found (wrangler tail).
-      console.warn("oauth register refused", JSON.stringify(body).slice(0, 2000));
+      // The log is how a new client's callback is found (Workers Logs keeps it). Only metadata fields are logged:
+      // a client may still send a client_secret or other values that must not be retained.
+      // Strings only, so a nested object under an allowed key cannot carry a secret into the log.
+      const text = (v: unknown) => typeof v === "string" ? v.slice(0, 300) : undefined;
+      const texts = (v: unknown) => Array.isArray(v) ? v.slice(0, 8).map(text) : text(v);
+      // A callback is identified by origin and path; userinfo, query and fragment may hold credentials.
+      const callback = (v: unknown) => {
+        if (typeof v !== "string") return undefined;
+        try { const u = new URL(v); return `${u.protocol}//${u.host}${u.pathname}`.slice(0, 300); } catch { return "<invalid url>"; }
+      };
+      console.warn("oauth register refused", JSON.stringify({
+        redirect_uris: Array.isArray(body.redirect_uris) ? body.redirect_uris.slice(0, 8).map(callback) : callback(body.redirect_uris), token_endpoint_auth_method: text(body.token_endpoint_auth_method),
+        grant_types: texts(body.grant_types), response_types: texts(body.response_types), client_name: text(body.client_name),
+      }));
       return error("invalid_client_metadata");
     }
     const id = random();
@@ -491,7 +505,7 @@ export class OAuthState {
     return {
       origin: ISSUER,
       originTrial: this.env.WEBMCP_ORIGIN_TRIAL,
-      grants: { list: () => this.grants(), update: (id, change) => this.updateGrant(id, change), revoke: (id) => this.revokeGrant(id) },
+      grants: { list: () => this.grants(), update: (id, change) => this.updateGrant(id, change), revoke: (id) => this.revokeGrant(id), restore: (id) => this.restoreGrant(id) },
       flows: { listPending: () => this.pendingFlows(), approve: (id, profile) => this.decide(id, { profile }), deny: (id) => this.decide(id, { denied: true }) },
       registry: { list: () => this.servers(), put: (id, registration) => this.putServer(id, registration), remove: (id) => this.removeServer(id) },
       hub: {
@@ -552,11 +566,29 @@ export class OAuthState {
     const result = await this.storage.transaction(async (store): Promise<Result<{ revoked: GrantId }>> => {
       const family = await store.get<Family>(`family:${id}`);
       if (!live(family)) return fail("not_found", "grant: no such connector");
-      if (!family.revoked) await store.put(`family:${id}`, { ...family, revoked: true });
+      if (!family.revoked) await store.put(`family:${id}`, { ...family, revoked: true, revokedBy: "owner" });
       return ok({ revoked: id });
     });
     // Also on a grant that is already revoked, so a second revoke retries a removal that failed.
     return result.ok ? ok({ ...result.value, ...await this.dropSubscriptions(id) }) : result;
+  }
+
+  private async restoreGrant(id: GrantId): Promise<Result<GrantView>> {
+    return this.storage.transaction(async (store): Promise<Result<GrantView>> => {
+      const family = await store.get<Family>(`family:${id}`);
+      if (!live(family)) return fail("not_found", "grant: no such connector");
+      const client = await store.get<Client>(`client:${family.client}`);
+      // A replayed refresh token or the client's own revocation is not the owner's mistake to undo.
+      // debt: a grant revoked before revokedBy existed carries no reason and is restorable; ceiling: such grants
+      // expire within SESSION_MS of 2026-12-02, upgrade: none needed after that.
+      if (family.revokedBy === "replay" || family.revokedBy === "client") return fail("conflict", "grant: the connector was not revoked by the owner, it must connect again");
+      const { revokedBy: _reason, ...rest } = family;
+      const next: Family = { ...rest, revoked: false };
+      // Still unusable with the flag cleared: an earlier OAUTH_GENERATION, or a profile its resource no longer carries.
+      if (this.grantView(id, next, client).revoked) return fail("conflict", "grant: the connector cannot be restored, it must connect again");
+      if (family.revoked) await store.put(`family:${id}`, next);
+      return ok(this.grantView(id, next, client));
+    });
   }
 
   // EventHub polls a subscription with the profile stored on it and never looks at the grant again, so the
@@ -723,7 +755,7 @@ export class OAuthState {
         if (!old || (!old.used && !live(old)) || !live(value) || value.client !== clientId || value.generation !== generation || value.revoked || value.resource !== resource || value.scope !== SCOPE ||
           !profilesFor(resource).includes(value.profile)) return false;
         if (old.used) {
-          await store.put(`family:${old.family}`, { ...value, revoked: true });
+          await store.put(`family:${old.family}`, { ...value, revoked: true, revokedBy: "replay" });
           return false;
         }
         id = old.family;
@@ -753,7 +785,7 @@ export class OAuthState {
     await this.storage.transaction(async (store) => {
       const token = await store.get<Token>(`refresh:${hash}`) ?? await store.get<Token>(`access:${hash}`);
       const family = token ? await store.get<Family>(`family:${token.family}`) : undefined;
-      if (token && live(family) && family.client === params.get("client_id")) await store.put(`family:${token.family}`, { ...family, revoked: true });
+      if (token && live(family) && family.client === params.get("client_id")) await store.put(`family:${token.family}`, { ...family, revoked: true, revokedBy: "client" });
     });
     return json({});
   }

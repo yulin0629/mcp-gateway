@@ -109,6 +109,9 @@ const confirmConfig = {
   description: "Submit the handoff approved by the user in the dispatch confirmation card.",
   inputSchema: cardConfirmationSchema,
 };
+function str(value: unknown): string | undefined {
+  return typeof value === "string" ? value.slice(0, 200) : undefined;
+}
 
 export async function createServer(env: UpstreamEnv, principal: Principal): Promise<McpServer> {
   const canDispatch = dispatchRole(env, principal).send;
@@ -169,11 +172,29 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
     const tool = entry.tools.find((t) => t.name === name);
     if (!tool) return text(`${id} has no tool "${name}". Tools: ${entry.tools.map((t) => t.name).join(", ")}`, true);
     if (!write && !readOnly(tool)) return text(`${id}.${name} changes data. Call it with call_write_tool.`, true);
+    const requestId = crypto.randomUUID();
+    const started = Date.now();
+    // Who called what, written before the backend is reached so a call whose client disconnects mid-way still
+    // leaves a record. Arguments and results are not logged; open_workspace adds its target so a worktree can be
+    // traced to a grant. The completion line repeats requestId with the outcome.
+    const who = { requestId, grant: principal.id, client: principal.client, label: principal.label,
+      profile: principal.profile, server: id, tool: name, write,
+      ...(name === "open_workspace" && backend.devspace ? { path: str(args?.path), mode: str(args?.mode) } : {}) };
+    console.log(JSON.stringify({ event: "tool_call_start", ...who }));
+    let status = "ok";
+    let error: string | undefined;
     try {
-      return await callTool(env, backend, name, args ?? {}, principal.client) as ToolResult;
+      const result = await callTool(env, backend, name, args ?? {}, { client: principal.client, grant: principal.id, requestId }) as ToolResult;
+      if (result.isError) status = "tool_error";
+      else if (!Array.isArray(result.content)) { status = "upstream_error"; error = "malformed"; }
+      return result;
     } catch (err) {
+      status = "upstream_error";
+      error = err instanceof UpstreamError ? err.kind : "exception";
       if (err instanceof UpstreamError) return text(err.message, true);
       throw err;
+    } finally {
+      console.log(JSON.stringify({ event: "tool_call", ...who, status, ms: Date.now() - started, error }));
     }
   };
   server.registerTool("call_tool", callConfig, forward(false));

@@ -220,7 +220,8 @@ test("skills: one skill per reachable backend, read on demand", async (t) => {
   backend(t, { text: "v1", calls: [] });
   const call = client("personal");
   const listed = await call("skills/list");
-  assert.deepEqual(listed.result.skills.map((s: any) => s.frontmatter.name), ["fxtwitter"], JSON.stringify(listed));
+  // worklog is answered by the gateway itself, so it is reachable whatever is configured
+  assert.deepEqual(listed.result.skills.map((s: any) => s.frontmatter.name), ["fxtwitter", "worklog"], JSON.stringify(listed));
   const uri = listed.result.skills[0].uri;
   const read = await call("resources/read", { uri });
   const text = read.result.contents[0].text as string;
@@ -229,7 +230,7 @@ test("skills: one skill per reachable backend, read on demand", async (t) => {
   assert.equal(new TextEncoder().encode(text).length, listed.result.skills[0].resources[0].size);
   // Clients that discover through resources/list see the skill files too.
   const resources = await call("resources/list");
-  assert.deepEqual(resources.result.resources.map((r: any) => r.uri), [uri], JSON.stringify(resources));
+  assert.deepEqual(resources.result.resources.map((r: any) => r.uri), [uri, "skill://worklog/SKILL.md"], JSON.stringify(resources));
 });
 
 test("a call that times out while the backend is still sending says the call may still be running", async (t) => {
@@ -321,9 +322,13 @@ test("a tool call carries the grant's chat product to the backend, so agentmemor
   resetListCache();
   t.after(resetListCache);
   const seen: (string | null)[] = [];
+  const grants: (string | null)[] = [];
   t.mock.method(globalThis, "fetch", async (input: Request) => {
     const body = await input.json() as any;
-    if (body.method === "tools/call") seen.push(input.headers.get("X-AgentMemory-MCP-Client"));
+    if (body.method === "tools/call") {
+      seen.push(input.headers.get("X-AgentMemory-MCP-Client"));
+      grants.push(input.headers.get("X-MCP-Gateway-Grant"));
+    }
     return Response.json({ jsonrpc: "2.0", id: body.id, result: body.method === "tools/list" ? { tools: TOOLS } : { content: [{ type: "text", text: "ok" }] } });
   });
   for (const principal of [{ id: "p1", profile: "personal", client: "claude-web" }, { id: "p2", profile: "all" }]) {
@@ -334,6 +339,29 @@ test("a tool call carries the grant's chat product to the backend, so agentmemor
     await response.text();
   }
   assert.deepEqual(seen, ["claude-web", null]);
+  assert.deepEqual(grants, ["p1", "p2"]);
+});
+
+test("the call log names a backend error by category, never by its message", async (t) => {
+  resetListCache();
+  t.after(resetListCache);
+  t.mock.method(globalThis, "fetch", async (input: Request) => {
+    const body = await input.json() as any;
+    if (body.method === "tools/list") return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: TOOLS } });
+    return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32602, message: "bad argument secret-value" } });
+  });
+  const lines: string[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(line); });
+  const handler = createMcpHandler(() => createServer(ENV, { id: "p1", profile: "all", client: "chatgpt-web" }), { legacy: "stateless" });
+  const response = await handler.fetch(new Request("https://gateway.test/mcp", { method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "call_tool" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "call_tool", arguments: { server: "fxtwitter", tool: "get_post", arguments: {} }, _meta: META } }) }));
+  await response.text();
+  const events = lines.map((line) => JSON.parse(line));
+  assert.deepEqual(events.map((e) => e.event), ["tool_call_start", "tool_call"]);
+  assert.equal(events[1].status, "upstream_error");
+  assert.equal(events[1].error, "rpc_error_-32602");
+  assert.ok(!lines.join("").includes("secret-value"));
 });
 
 test("a registered backend is listed for its profile and called with its own token", async (t) => {
@@ -370,4 +398,45 @@ test("a registration replaced under the same id gets its own tool list; a stored
   setRegistered([{ ...entry("https://first.example.test/mcp", "one"), id: "fxtwitter" }]);
   assert.equal(visible("all").filter((b) => b.id === "fxtwitter").length, 1);
   assert.notEqual(visible("all").find((b) => b.id === "fxtwitter")?.url, "https://first.example.test/mcp");
+});
+
+test("worklog: a report is answered by the gateway itself and written to the call log", async (t) => {
+  const state = { text: "v1", calls: [] as any[] };
+  backend(t, state);
+  const lines: any[] = [];
+  t.mock.method(console, "log", (line: string) => { lines.push(JSON.parse(line)); });
+  const handler = createMcpHandler(() => createServer(ENV, { id: "grant-1", profile: "work", client: "chatgpt-web" }), { legacy: "stateless" });
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const response = await handler.fetch(new Request("https://gateway.test/mcp", { method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": name },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args, _meta: META } }) }));
+    const text = await response.text();
+    const data = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).at(-1);
+    return JSON.parse(data ? data.slice(5) : text).result;
+  };
+  const report = { conversation: "  登入流程  ", summary: "改好了，測試通過。", status: "done" };
+
+  const refused = await call("call_tool", { server: "worklog", tool: "report_work", arguments: report });
+  assert.equal(refused.isError, true, "a report writes, so call_tool refuses it");
+
+  const done = await call("call_write_tool", { server: "worklog", tool: "report_work", arguments: report });
+  assert.equal(done.isError, undefined, JSON.stringify(done));
+  const logged = lines.filter((l) => l.event === "tool_call_report");
+  assert.equal(logged.length, 1);
+  const { requestId, ...fields } = logged[0];
+  assert.deepEqual(fields, { event: "tool_call_report", grant: "grant-1", client: "chatgpt-web", conversation: "登入流程", summary: "改好了，測試通過。", status: "done", trigger: "self" });
+  assert.equal(lines.find((l) => l.event === "tool_call" && l.server === "worklog").requestId, requestId);
+  assert.equal(state.calls.length, 0, "no backend is called for a report");
+
+  for (const bad of [{ ...report, status: "finished" }, { ...report, summary: "" }, { ...report, conversation: "x".repeat(121) },
+    { ...report, trigger: "cron" }, { ...report, triger: "scheduled" }, { ...report, url: "http://example.com/c/1" },
+    { ...report, url: "https://user:secret@example.com/c/1" }]) {
+    assert.equal((await call("call_write_tool", { server: "worklog", tool: "report_work", arguments: bad })).isError, true, JSON.stringify(bad));
+  }
+  assert.equal(lines.filter((l) => l.event === "tool_call_report").length, 1, "a refused report leaves no report line");
+  // The schema's limit counts characters, not UTF-16 units: 120 emoji are a valid title.
+  assert.equal((await call("call_write_tool", { server: "worklog", tool: "report_work", arguments: { ...report, conversation: "🙂".repeat(120) } })).isError, undefined);
+  // A link is logged without its query and fragment: either can carry a token.
+  await call("call_write_tool", { server: "worklog", tool: "report_work", arguments: { ...report, url: "https://chatgpt.com/c/abc?access_token=secret#frag" } });
+  assert.equal(lines.filter((l) => l.event === "tool_call_report").at(-1).url, "https://chatgpt.com/c/abc");
 });
