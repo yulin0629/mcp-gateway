@@ -2,6 +2,7 @@
 //
 // The gateway exposes the existing tool_result.changed watcher and a small, explicit dispatch.requested
 // source. Dispatch delivers to one subscribed callback and returns its HTTP acknowledgement.
+import { server as webauthn } from "@passwordless-id/webauthn";
 import { ProtocolError } from "@modelcontextprotocol/server";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -45,11 +46,16 @@ export const dispatchToolSchema = z.strictObject({
   issue_id: z.uuid().describe("Linear issue UUID"),
   event_id: z.uuid().describe("Unique dispatch UUID; reuse it when retrying this handoff"),
 });
+const encoded = z.string().regex(/^[a-zA-Z0-9_-]+$/);
+const signedApproval = z.object({
+  id: encoded, rawId: encoded, type: z.literal("public-key"), clientExtensionResults: z.object({}),
+  response: z.object({ clientDataJSON: encoded, authenticatorData: encoded, signature: encoded }),
+});
 type DispatchRequest = z.infer<typeof dispatchToolSchema>;
 
 // Pairing is owner-controlled. A separate receiving grant cannot publish another handoff. One grant set as
 // both (a chat and its Dot in the same ChatGPT account) can send to its own subscription; every send still
-// needs the in-chat confirmation, and the receipt cap bounds a loop to 256 events a day.
+// needs owner confirmation, and the receipt cap bounds a loop to 256 events a day.
 export function dispatchRole(env: UpstreamEnv, principal: Principal): { send: boolean; receive: boolean } {
   if (!env.EVENT_HUB || !env.DISPATCH_SENDER_GRANT || !env.DISPATCH_RECEIVER_GRANT || principal.profile === "machines") {
     return { send: false, receive: false };
@@ -185,9 +191,9 @@ export async function sign(key: Uint8Array, id: string, timestamp: string, body:
   return `v1,${btoa(String.fromCharCode(...mac))}`;
 }
 
-type DeliveryError = "connection_refused" | "timeout" | "http_4xx" | "http_429" | "http_5xx" | "challenge_failed";
+type DeliveryError = "approval_expired" | "connection_refused" | "timeout" | "http_4xx" | "http_429" | "http_5xx" | "challenge_failed";
 type SigningRotation = { secret: string; until: number };
-async function post(sub: { id: string; url: string; secret: string; rotation?: SigningRotation }, messageId: string, payload: unknown, verify = false): Promise<{ ok: true; body: string } | { ok: false; reason: DeliveryError; retryAt?: number }> {
+async function post(sub: { id: string; url: string; secret: string; rotation?: SigningRotation }, messageId: string, payload: unknown, verify = false, deadline = Infinity): Promise<{ ok: true; body: string } | { ok: false; reason: DeliveryError; retryAt?: number }> {
   const key = validSecret(sub.secret);
   if (!key || !validCallback(sub.url)) return { ok: false, reason: "connection_refused" };
   const body = JSON.stringify(payload);
@@ -198,6 +204,7 @@ async function post(sub: { id: string; url: string; secret: string; rotation?: S
       const previous = validSecret(sub.rotation.secret);
       if (previous) signatures.push(await sign(previous, messageId, timestamp, body));
     }
+    if (Date.now() >= deadline) return { ok: false, reason: "approval_expired" };
     const response = await fetch(sub.url, {
       method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000), body,
       headers: { "Content-Type": "application/json", "webhook-id": messageId, "webhook-timestamp": timestamp,
@@ -282,6 +289,7 @@ function info(sub: Subscription): SubscriptionInfo {
   };
 }
 interface HubStorage {
+  transaction<T>(fn: (store: Pick<HubStorage, "get" | "put" | "delete">) => Promise<T>): Promise<T>;
   get<T>(key: string): Promise<T | undefined>;
   put<T>(key: string, value: T): Promise<void>;
   delete(key: string): Promise<boolean>;
@@ -298,6 +306,14 @@ interface DispatchInput extends DispatchRequest {
   sender: string;
   profile: string;
 }
+interface Approval extends DispatchInput {
+  receiver: string;
+  expires: number;
+  challenge: string;
+  credential: string;
+  receipt: string;
+}
+
 interface DispatchRecord {
   eventId: string;
   expires: number;
@@ -308,6 +324,15 @@ interface DispatchRecord {
   status: "pending" | "delivered" | "failed";
   attempts: number;
   error?: DeliveryError | "inactive" | "unconfirmed";
+}
+
+function newReceipt(input: DispatchInput, now: number): DispatchRecord {
+  return { eventId: input.event_id, issueId: input.issue_id, recipient: input.recipient, timestamp: new Date(now).toISOString(),
+    expires: now + TTL_MS, status: "pending", attempts: 0 };
+}
+
+async function receiptKey(input: DispatchInput): Promise<string> {
+  return `dispatch:${await digest(canonical([input.sender, input.event_id]))}`;
 }
 
 async function wait(milliseconds: number): Promise<void> {
@@ -334,8 +359,18 @@ export class EventHub {
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
     const body = await request.json() as Record<string, unknown>;
-    if (path === "/subscribe") return Response.json(await this.subscribe(body as unknown as SubscribeInput));
-    if (path === "/dispatch") return Response.json(await this.dispatch(body as unknown as DispatchInput));
+    if (path === "/subscribe" || path === "/prepare-card") {
+      const queue = path === "/subscribe" ? "subscriptionQueue" : "approvalQueue";
+      const run = this[queue].then(() => path === "/subscribe"
+        ? this.subscribeNow(body as unknown as SubscribeInput)
+        : this.prepareCard(body as unknown as DispatchInput));
+      this[queue] = run.catch(() => undefined);
+      return Response.json(await run);
+    }
+    if (path === "/view-card" || path === "/confirm-card") return Response.json(await this.card(body, path === "/confirm-card"));
+    if (path === "/dispatch" && this.env.DISPATCH_PASSKEY === undefined) {
+      return Response.json(await this.confirmForm(body as unknown as DispatchInput, body.ticket));
+    }
     if (path === "/unsubscribe") {
       return Response.json({ removed: await this.storage.delete(`sub:${String(body.id)}`) });
     }
@@ -357,19 +392,18 @@ export class EventHub {
     return new Response(null, { status: 404 });
   }
 
-  // Subscribes run one at a time. The cap check and the insert are separated by the endpoint check, a fetch,
+  // Subscription and approval inserts run one at a time. The cap check and the insert are separated by the endpoint check, a fetch,
   // and a Durable Object runs other requests while it waits on a fetch.
   // debt: ceiling: one slow receiver delays other subscribes by up to the 10 s fetch timeout;
   // upgrade: per-grant reservations if subscribes ever become frequent.
-  private queue: Promise<unknown> = Promise.resolve();
-  private subscribe(input: SubscribeInput): Promise<Record<string, unknown>> {
-    const run = this.queue.then(() => this.subscribeNow(input));
-    this.queue = run.catch(() => undefined);
-    return run;
-  }
+  private subscriptionQueue: Promise<unknown> = Promise.resolve();
+  private approvalQueue: Promise<unknown> = Promise.resolve();
 
+  // Covers the gap between consuming an approval and completing the callback. After an
+  // isolate restart the durable attempt record controls recovery under a fresh confirmation.
+  private readonly sending = new Map<string, Approval>();
   private dispatchQueue: Promise<unknown> = Promise.resolve();
-  private dispatch(input: DispatchInput): Promise<Record<string, unknown>> {
+  private dispatch(input: Approval): Promise<Record<string, unknown>> {
     const run = this.dispatchQueue.then(() => this.dispatchNow(input));
     this.dispatchQueue = run.catch(() => undefined);
     return run;
@@ -426,66 +460,204 @@ export class EventHub {
     } };
   }
 
-  private async dispatchNow(input: DispatchInput): Promise<Record<string, unknown>> {
+  private async activeRoute(input: DispatchInput): Promise<Subscription | undefined> {
+    if (!dispatchRole(this.env, { id: input.sender, profile: input.profile }).send || !await pairActive(this.env, input.profile)) return;
+    const sub = await this.storage.get<Subscription>(`sub:${input.recipient}`);
+    if (sub?.eventName === DISPATCH_EVENT_NAME && sub.principal === this.env.DISPATCH_RECEIVER_GRANT &&
+        sub.profile === input.profile && sub.expires > Date.now()) return sub;
+  }
+
+  private async prepareCard(input: DispatchInput) {
+    // Empty credentials identify native forms only when this deployment has no pin.
+    const { DISPATCH_PASSKEY: pin = "" } = this.env;
+    const sub = await this.activeRoute(input);
+    if (!sub || typeof pin !== "string" || (this.env.DISPATCH_PASSKEY !== undefined && !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(pin))) {
+      return { error: { code: INVALID_PARAMS, message: "Dispatch route or passkey is unavailable" } };
+    }
+    const key = await receiptKey(input);
+    const pending = await this.storage.list<Approval>({ prefix: "card:" });
+    const stored = await this.storage.get<DispatchRecord>(key);
+    if (stored && (stored.issueId !== input.issue_id || stored.recipient !== input.recipient || stored.expires <= Date.now())) {
+      return { error: { code: INVALID_PARAMS, message: "Dispatch ID unavailable" } };
+    }
+    if (stored?.status === "delivered") {
+      return { result: { eventId: stored.eventId, delivered: true, duplicate: true, attempts: stored.attempts } };
+    }
+    if (stored?.retryAt && stored.retryAt > Date.now()) {
+      return { result: { eventId: stored.eventId, delivered: false, attempts: stored.attempts,
+        error: stored.error, retryAfter: new Date(stored.retryAt).toISOString() } };
+    }
+    const previous = stored ? { attempts: stored.attempts, error: stored.error } : undefined;
+    const inFlight = this.sending.get(key);
+    if (inFlight) {
+      if (inFlight.issue_id !== input.issue_id || inFlight.recipient !== input.recipient) {
+        return { error: { code: INVALID_PARAMS, message: "Dispatch ID reserved for another handoff" } };
+      }
+      return { result: { eventId: input.event_id, status: "sending" } };
+    }
+    for (const [key, card] of pending) {
+      if (card.expires <= Date.now() || card.credential !== pin) {
+        await this.storage.delete(key);
+        pending.delete(key);
+        continue;
+      }
+      if (card.sender !== input.sender ||
+          card.receiver !== sub.principal || card.profile !== input.profile || card.event_id !== input.event_id) continue;
+      if (card.issue_id !== input.issue_id || card.recipient !== input.recipient) {
+        return { error: { code: INVALID_PARAMS, message: "Dispatch ID reserved for another handoff" } };
+      }
+      return { result: { ticket: key.slice("card:".length), expires: card.expires, previous } };
+    }
+    if (!stored) {
+      // One slot per distinct event across pending, in-flight and completed handoffs.
+      const slots = new Set([...pending.values()].map(card => card.receipt));
+      for (const id of this.sending.keys()) slots.add(id);
+      for (const id of (await this.storage.list({ prefix: "dispatch:" })).keys()) slots.add(id);
+      if (slots.size >= MAX_DISPATCH_RECEIPTS) {
+        return { error: { code: INVALID_PARAMS, message: "Dispatch receipt limit reached; try after expiry" } };
+      }
+    }
+    if (pending.size >= MAX_DISPATCH_RECEIPTS) {
+      return { error: { code: INVALID_PARAMS, message: "Too many pending confirmations" } };
+    }
+    const ticket = crypto.randomUUID();
+    const expires = Math.min(sub.expires, stored?.expires ?? Infinity, Date.now() + 300_000);
+    const expired = { error: { code: INVALID_PARAMS, message: "Dispatch confirmation expired" } };
+    if (expires <= Date.now()) return expired;
+    const approval: Approval = { ...input, receiver: sub.principal, expires, challenge: webauthn.randomChallenge(), credential: pin, receipt: key };
+    await this.schedule(expires);
+    await this.storage.put(`card:${ticket}`, approval);
+    if (expires <= Date.now()) {
+      await this.storage.delete(`card:${ticket}`);
+      return expired;
+    }
+    return { result: { ticket, expires, previous } };
+  }
+
+  // Only the Access-protected page can reach these methods. The link locates a request, never authorizes it.
+  private async card(body: Record<string, unknown>, confirm: boolean) {
+    const denied = { error: { code: INVALID_PARAMS, message: "Dispatch confirmation unavailable or expired" } };
+    if (!z.uuid().safeParse(body.ticket).success) return denied;
+    const key = `card:${body.ticket}`;
+    const card = await this.storage.get<Approval>(key);
+    if (!card?.credential || card.receiver !== this.env.DISPATCH_RECEIVER_GRANT || card.credential !== this.env.DISPATCH_PASSKEY ||
+        card.expires <= Date.now()) return denied;
+    const [id, publicKey] = card.credential.split(".");
+    const { recipient, issue_id, event_id, challenge, expires } = card;
+    if (!confirm) {
+      if (!await this.activeRoute(card)) return denied;
+      return { result: { recipient, issue_id, event_id, challenge, expires, id } };
+    }
+    const assertion = signedApproval.safeParse(body.assertion);
+    if (!assertion.success || assertion.data.rawId !== id) return denied;
+    try {
+      await webauthn.verifyAuthentication(assertion.data, { id, publicKey, algorithm: "ES256", transports: [] },
+        { origin: ISSUER, challenge, userVerified: true });
+    } catch { return denied; }
+    return this.consume(key, card);
+  }
+
+  private async confirmForm(input: DispatchInput, ticket: unknown) {
+    const denied = { error: { code: INVALID_PARAMS, message: "Dispatch form unavailable or already used" } };
+    if (!z.uuid().safeParse(ticket).success) return denied;
+    const key = `card:${ticket}`;
+    const card = await this.storage.get<Approval>(key);
+    if (!card) {
+      // A replay can read a successful receipt but can never reopen a failed attempt.
+      const record = await this.storage.get<DispatchRecord>(await receiptKey(input));
+      if (record?.status !== "delivered" || record.expires <= Date.now() || record.issueId !== input.issue_id ||
+          record.recipient !== input.recipient || !await this.activeRoute(input)) return denied;
+      return { result: { eventId: record.eventId, delivered: true, duplicate: true, attempts: record.attempts } };
+    }
+    if (card.credential !== "" || card.receiver !== this.env.DISPATCH_RECEIVER_GRANT ||
+        card.sender !== input.sender || card.profile !== input.profile || card.recipient !== input.recipient ||
+        card.issue_id !== input.issue_id || card.event_id !== input.event_id) return denied;
+    return this.consume(key, card);
+  }
+
+  private async consume(key: string, card: Approval) {
+    const denied = { error: { code: INVALID_PARAMS, message: "Dispatch confirmation unavailable or expired" } };
+    const { receipt, expires } = card;
+    if (expires <= Date.now() || this.sending.has(receipt)) return denied;
+    this.sending.set(receipt, card);
+    try {
+      // Consume the challenge and reserve the event together, even if OAuth or the isolate
+      // fails before dispatch starts. A retry must keep the original handoff and get a fresh confirmation.
+      const claimed = await this.storage.transaction(async store => {
+        if (expires <= Date.now() || !await store.delete(key)) return false;
+        if (!await store.get(receipt)) {
+          await store.put(receipt, { ...newReceipt(card, Date.now()), status: "failed", error: "unconfirmed" });
+        }
+        return true;
+      });
+      if (!claimed) return denied;
+      return await this.dispatch(card);
+    } finally {
+      this.sending.delete(receipt);
+    }
+  }
+
+  private async dispatchNow(input: Approval): Promise<Record<string, unknown>> {
     const now = Date.now();
     const denied = { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
-    if (!dispatchRole(this.env, { id: input.sender, profile: input.profile }).send) return denied;
+    if (!await this.activeRoute(input) || input.expires <= Date.now()) return denied;
     const key = `sub:${input.recipient}`;
-    const active = (sub: Subscription | undefined): sub is Subscription => !!sub &&
-      sub.eventName === DISPATCH_EVENT_NAME && sub.principal === this.env.DISPATCH_RECEIVER_GRANT &&
-      sub.profile === input.profile && sub.expires > Date.now();
-    if (!await pairActive(this.env, input.profile) || !active(await this.storage.get<Subscription>(key))) return denied;
-    const dedupeKey = `dispatch:${await digest(canonical([input.sender, input.event_id]))}`;
-    const stored = await this.storage.get<DispatchRecord>(dedupeKey);
-    // Do not replace an expired row while an alarm could still be removing its snapshot.
-    if (stored && stored.expires <= now) return { error: { code: INVALID_PARAMS, message: "Event replay window expired" } };
-    const previous = stored;
-    if (previous && (previous.issueId !== input.issue_id || previous.recipient !== input.recipient)) return { error: { code: INVALID_PARAMS, message: "Event ID already used for a different handoff" } };
-    const record: DispatchRecord = previous ?? { eventId: input.event_id, issueId: input.issue_id, recipient: input.recipient, timestamp: new Date(now).toISOString(),
-      expires: now + TTL_MS, status: "pending", attempts: 0 };
+    const dedupeKey = input.receipt;
+    const previous = await this.storage.get<DispatchRecord>(dedupeKey);
+    if (!previous || previous.expires <= Date.now() || previous.issueId !== input.issue_id || previous.recipient !== input.recipient) return denied;
+    const record = { ...previous };
     // A confirmed retry of a failed handoff gets a new attempt budget under the same event ID,
     // so a receiver that already has it can still deduplicate.
-    const reopened = record.status === "failed" && !(record.retryAt && record.retryAt > now);
+    // An interrupted last attempt has no acknowledgement. A fresh confirmation
+    // permits a retry with the original event ID, just as for a recorded failure.
+    const interrupted = record.status === "pending" && record.attempts >= DISPATCH_RETRY_DELAYS_MS.length;
+    const reopened = (record.status === "failed" || interrupted) && !(record.retryAt && record.retryAt > now);
     if (reopened) { record.status = "pending"; record.attempts = 0; delete record.error; }
-    const receipt = () => ({ result: { eventId: record.eventId, delivered: record.status === "delivered", duplicate: !!previous && !reopened,
+    const receipt = () => ({ result: { eventId: record.eventId, delivered: record.status === "delivered", duplicate: !reopened,
       attempts: record.attempts, ...(record.retryAt ? { retryAfter: new Date(record.retryAt).toISOString() } : {}), ...(record.error ? { error: record.error } : {}) } });
     if (record.status !== "pending" || (record.retryAt && record.retryAt > now)) return receipt();
     delete record.retryAt;
-    if (!previous && (await this.storage.list({ prefix: "dispatch:" })).size >= MAX_DISPATCH_RECEIPTS) {
-      return { error: { code: INVALID_PARAMS, message: "Dispatch receipt limit reached; try after expiry" } };
-    }
     await this.schedule(record.expires);
     const event = { eventId: record.eventId, name: DISPATCH_EVENT_NAME, timestamp: record.timestamp, data: { issue_id: record.issueId }, cursor: null };
     const noteOutcome = async () => {
       const current = await this.storage.get<Subscription>(key);
-      if (!active(current)) return;
+      if (current?.eventName !== DISPATCH_EVENT_NAME || current.principal !== this.env.DISPATCH_RECEIVER_GRANT ||
+          current.profile !== input.profile || current.expires <= Date.now()) return;
       const patch = record.status === "delivered" ? { lastDeliveryAt: new Date().toISOString(), lastError: null, failedSince: undefined }
         : { lastError: record.error, failedSince: current.failedSince ?? new Date().toISOString() };
       await this.storage.put(key, { ...current, ...patch });
     };
+    const deadline = Math.min(record.expires, input.expires);
     record.error = "unconfirmed";
     while (record.attempts < DISPATCH_RETRY_DELAYS_MS.length) {
       await wait(DISPATCH_RETRY_DELAYS_MS[record.attempts]);
-      if (!await pairActive(this.env, input.profile)) { record.error = "inactive"; break; }
-      const target = await this.storage.get<Subscription>(key);
-      if (!active(target)) { record.error = "inactive"; break; }
+      const target = await this.activeRoute(input);
+      if (!target) { record.error = "inactive"; break; }
+      if (Date.now() >= deadline) { record.error = "approval_expired"; break; }
       // Reserve this attempt before network I/O. A caller retry after interruption uses the remaining budget.
       record.attempts++;
       await this.storage.put(dedupeKey, record);
-      const sent = await post(target, record.eventId, event);
+      const sent = await post(target, record.eventId, event, false, deadline);
       if (sent.ok) { record.status = "delivered"; delete record.error; break; }
       record.error = sent.reason;
+      if (sent.reason === "approval_expired") record.attempts--;
       if (!retryable(sent.reason)) break;
       if (sent.retryAt) {
-        if (sent.retryAt >= record.expires) break;
-        // Kept on a failed record too, so a reopened retry cannot send before the receiver's deadline.
-        record.retryAt = sent.retryAt;
+        // Respect a longer deadline for the entire remaining lifetime of this receipt.
+        record.retryAt = Math.min(sent.retryAt, 8.64e15); // largest representable Date
+        if (record.retryAt >= record.expires) break;
         if (record.attempts < DISPATCH_RETRY_DELAYS_MS.length) {
           await this.storage.put(dedupeKey, record);
           await noteOutcome();
           return receipt();
         }
       }
+    }
+    if (previous.attempts > 0 && (record.error === "approval_expired" || record.error === "inactive") &&
+        record.attempts === (reopened ? 0 : previous.attempts)) {
+      // A reservation can expire while signing. Report this refusal without erasing the last POST outcome.
+      await this.storage.put(dedupeKey, previous);
+      return receipt();
     }
     if (record.status === "pending") record.status = "failed";
     await this.storage.put(dedupeKey, record);
@@ -510,9 +682,11 @@ export class EventHub {
     for (const [key, verified] of await this.storage.list<{ expires: number }>({ prefix: "verified:" })) {
       if (verified.expires <= now) await this.storage.delete(key);
     }
-    for (const [key, dispatch] of await this.storage.list<DispatchRecord>({ prefix: "dispatch:" })) {
-      if (dispatch.expires <= now) await this.storage.delete(key);
-      else next = Math.min(next, dispatch.expires);
+    for (const prefix of ["dispatch:", "card:"]) {
+      for (const [key, record] of await this.storage.list<{ expires: number }>({ prefix })) {
+        if (record.expires <= now) await this.storage.delete(key);
+        else next = Math.min(next, record.expires);
+      }
     }
     for (const [key, sub] of await this.storage.list<Subscription>({ prefix: "sub:" })) {
       if (sub.expires <= Date.now()) { await this.storage.delete(key); continue; }
@@ -544,7 +718,7 @@ export class EventHub {
 interface SubscribeInput { id: string; principal: string; profile: string; eventName?: EventName; args: EventArgs; url: string; secret: string; hash: string; ttlMs?: number | null }
 type HubEnv = UpstreamEnv & { EVENT_HUB?: { idFromName(name: string): unknown; get(id: unknown): { fetch(input: string, init?: RequestInit): Promise<Response> } } };
 
-async function hub(env: HubEnv, path: string, body: unknown): Promise<Record<string, unknown>> {
+export async function hub(env: HubEnv, path: string, body: unknown): Promise<Record<string, unknown>> {
   const ns = env.EVENT_HUB;
   if (!ns) throw new ProtocolError(-32603, "Event storage unavailable");
   const response = await ns.get(ns.idFromName("events")).fetch(`https://event-hub${path}`, { method: "POST", body: JSON.stringify(body) });
@@ -554,8 +728,8 @@ async function hub(env: HubEnv, path: string, body: unknown): Promise<Record<str
 
 // ---- MCP methods ------------------------------------------------------------------------------
 
-export async function requestDispatch(env: UpstreamEnv, principal: Principal, input: DispatchRequest): Promise<Record<string, unknown>> {
-  const answer = await hub(env as HubEnv, "/dispatch", { ...input, sender: principal.id, profile: principal.profile });
+export async function requestDispatch(env: UpstreamEnv, principal: Principal, input: DispatchRequest & { ticket?: string }, path: "/dispatch" | "/prepare-card"): Promise<Record<string, unknown>> {
+  const answer = await hub(env as HubEnv, path, { ...input, sender: principal.id, profile: principal.profile });
   if (answer.error) {
     const error = answer.error as { code: number; message: string; data?: unknown };
     throw new ProtocolError(error.code, error.message, error.data);
