@@ -131,7 +131,7 @@ const subscription = (id: string, grant: string, over: Json = {}) => ({
   nextRun: Date.now() + 300_000, expires: Date.now() + 3_600_000, args: { server: "fxtwitter", tool: "get_post", arguments: { url: "u" }, interval_minutes: 5 }, ...over,
 });
 
-test("only an Access owner can preauthorize an exact dispatch, without sending it", async () => {
+test("only an Access owner can preauthorize an exact dispatch, without sending it", async (t) => {
   const f = setup();
   const { grant, access_token } = await f.connect();
   const { grant: receiver } = await f.connect("Receiver");
@@ -144,9 +144,12 @@ test("only an Access owner can preauthorize an exact dispatch, without sending i
   assert.equal((await f.api("authorize_dispatch", { ...fields, sender: grant })).status, 400);
   assert.equal((await f.api("authorize_dispatch", { ...fields, issue_id: "not-an-issue" })).status, 400);
   assert.equal(f.hubStorage.records.size, 1);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
   const approved = await f.value("authorize_dispatch", fields);
   assert.deepEqual(approved, { status: "authorized", expires: approved.expires });
   assert.ok(approved.expires > Date.now() && approved.expires <= Date.now() + 300_000);
+  now += 60000;
   assert.deepEqual(await f.value("authorize_dispatch", fields), approved);
   assert.equal((await f.hubStorage.list({ prefix: "dispatch:" })).size, 0);
   assert.equal((await f.hubStorage.list({ prefix: "form:" })).size, 1);

@@ -483,11 +483,11 @@ test("unsubscribing an unrelated watch cannot interrupt a dispatch approval", as
   const { input, send, oauth } = world(t);
   const recipient = "sub_111111111111111111111111";
   await send("/subscribe", input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} }));
-  await send("/subscribe", input("other", { principal: "elsewhere" }));
+  assert.equal((await send("/subscribe", input("other", { principal: "elsewhere" }))).result.id, "other");
   const fetch = oauth.get().fetch;
   t.mock.method(oauth, "get", () => ({ fetch: async (url: string, init: RequestInit) => {
     const before = await fetch(url, init);
-    await send("/unsubscribe", { id: "other" });
+    assert.equal((await send("/unsubscribe", { id: "other" })).removed, true);
     return before;
   } }));
   const approval = await send("/authorize-dispatch", { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
@@ -537,9 +537,49 @@ test("chat can recover in-flight status and Retry-After without another approval
   const after = await send("/authorized-dispatch", job);
   assert.ok(first.result.retryAfter);
   assert.equal(after.result?.retryAfter, first.result.retryAfter);
+  t.mock.method(Date, "now", () => Date.parse(first.result.retryAfter) + 1);
+  assert.ok((await send("/authorized-dispatch", job)).error);
   assert.equal(during?.result.status, "sending");
   assert.ok((await send("/authorized-dispatch", { ...job, issue_id: crypto.randomUUID() })).error);
   assert.equal(state.hooks.filter(h => h.body.eventId).length, 1);
+});
+
+test("expiry and recreation during owner approval cannot change the selected subscription", async (t) => {
+  const { input, oauth, send, storage } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  const sub = input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} });
+  assert.equal((await send("/subscribe", sub)).result.id, recipient);
+  const before = storage.map.get("sub:" + recipient);
+  const fetch = oauth.get().fetch;
+  const race = t.mock.method(oauth, "get", () => ({ fetch: async (url: string, init: RequestInit) => {
+    race.mock.restore();
+    t.mock.method(Date, "now", () => before.expires);
+    assert.equal((await send("/subscribe", sub)).result.id, recipient);
+    return fetch(url, init);
+  } }));
+  const result = await send("/authorize-dispatch", { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
+  assert.notEqual(before.instance, storage.map.get("sub:" + recipient).instance);
+  assert.ok(result.error);
+  assert.equal((await storage.list({ prefix: "form:" })).size, 0);
+});
+
+test("a first approval during a legacy key rotation preserves the same subscription", async (t) => {
+  const { state, input, send, storage } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  const sub = input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} });
+  assert.equal((await send("/subscribe", sub)).result.id, recipient);
+  delete storage.map.get("sub:" + recipient).instance;
+  const fields = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  let approved;
+  state.receiver = async body => {
+    approved = await send("/authorize-dispatch", fields);
+    return echo(body);
+  };
+  const renewal = await send("/subscribe", { ...sub, secret: "whsec_" + btoa("x".repeat(32)) });
+  assert.equal(approved?.result.status, "authorized");
+  assert.equal(renewal.result?.id, recipient);
+  state.receiver = echo;
+  assert.equal((await send("/authorized-dispatch", { ...fields, sender: "sender", profile: "personal" })).result.delivered, true);
 });
 
 test("a deployment retaining the retired binding allows renewal but never offers a form", async (t) => {

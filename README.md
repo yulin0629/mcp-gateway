@@ -51,8 +51,10 @@ This authorizes only those IDs and sends nothing. The paired sender must call th
 the same IDs within five minutes. Anyone with that grant and those IDs can redeem the approval.
 Do not give the sender dashboard access. Deleting the subscription cancels unused approvals.
 
-Both methods expire within five minutes. After a failure, wait until any `retryAfter` deadline
-and obtain fresh approval for the same event. Repeating a successful call returns the receipt.
+Both approvals last at most five minutes. Repeating the approval does not extend its lifetime.
+Repeat the same three IDs to check status. A chat without forms can recover `sending` while
+delivery is in progress, the `retryAfter` deadline during a cooldown, or a successful receipt.
+After a failure, wait until any deadline and obtain fresh approval for the same event.
 
 The signed event carries the issue UUID. The Dot reads the issue through its own Linear grant.
 
