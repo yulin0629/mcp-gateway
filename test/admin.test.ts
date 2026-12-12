@@ -134,9 +134,10 @@ const subscription = (id: string, grant: string, over: Json = {}) => ({
 test("only an Access owner can preauthorize an exact dispatch, without sending it", async () => {
   const f = setup();
   const { grant, access_token } = await f.connect();
-  for (const target of [f.env, f.hubEnv]) Object.assign(target, { DISPATCH_SENDER_GRANT: grant, DISPATCH_RECEIVER_GRANT: grant });
+  const { grant: receiver } = await f.connect("Receiver");
+  for (const target of [f.env, f.hubEnv]) Object.assign(target, { DISPATCH_SENDER_GRANT: grant, DISPATCH_RECEIVER_GRANT: receiver });
   const fields = { subscription: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
-  await f.hubStorage.put("sub:" + fields.subscription, subscription(fields.subscription, grant, { eventName: "dispatch.requested", args: {} }));
+  await f.hubStorage.put("sub:" + fields.subscription, subscription(fields.subscription, receiver, { eventName: "dispatch.requested", args: {} }));
   for (const headers of [SERVICE, { Authorization: "Bearer " + access_token }, { ...OWNER, Origin: "https://evil.example" }]) {
     assert.equal((await f.api("authorize_dispatch", fields, headers)).status, 403);
   }
@@ -148,8 +149,30 @@ test("only an Access owner can preauthorize an exact dispatch, without sending i
   assert.ok(approved.expires > Date.now() && approved.expires <= Date.now() + 300_000);
   assert.deepEqual(await f.value("authorize_dispatch", fields), approved);
   assert.equal((await f.hubStorage.list({ prefix: "dispatch:" })).size, 0);
+  assert.equal((await f.hubStorage.list({ prefix: "form:" })).size, 1);
   await f.value("revoke_connector", { grant });
+  assert.equal((await f.hubStorage.list({ prefix: "form:" })).size, 0);
+  assert.ok(await f.hubStorage.get("sub:" + fields.subscription));
   assert.equal((await f.api("authorize_dispatch", fields)).status, 409);
+});
+
+test("restoring a sender after failed cleanup never restores an earlier owner approval", async () => {
+  const f = setup();
+  const { grant } = await f.connect();
+  const { grant: receiver } = await f.connect("Receiver");
+  for (const target of [f.env, f.hubEnv]) Object.assign(target, { DISPATCH_SENDER_GRANT: grant, DISPATCH_RECEIVER_GRANT: receiver });
+  const fields = { subscription: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  await f.hubStorage.put("sub:" + fields.subscription, subscription(fields.subscription, receiver, { eventName: "dispatch.requested", args: {} }));
+  await f.value("authorize_dispatch", fields);
+  const hub = f.env.EVENT_HUB;
+  f.env.EVENT_HUB = { get() { throw new Error("unavailable"); } };
+  assert.deepEqual(await f.value("revoke_connector", { grant }), { revoked: grant });
+  f.env.EVENT_HUB = hub;
+  await f.value("restore_connector", { grant });
+  const response = await hub.get().fetch("https://event-hub/authorized-dispatch", { method: "POST", body: JSON.stringify({
+    sender: grant, profile: "personal", recipient: fields.subscription, issue_id: fields.issue_id, event_id: fields.event_id,
+  }) });
+  assert.ok((await response.json()).error, "the former approval must not start a webhook");
 });
 
 test("the gate: only the owner's Access login, from the dashboard's own origin, reaches any /admin path", async () => {
