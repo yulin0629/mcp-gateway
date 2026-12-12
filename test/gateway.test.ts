@@ -102,7 +102,7 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
   };
   const call = client("personal", env);
   const listed = await call("tools/list");
-  assert.deepEqual(listed.result.tools.map((tool: any) => tool.name), ["search_tools", "call_tool", "call_write_tool", "prepare_dispatch", "confirm_dispatch", "request_dispatch"]);
+  assert.deepEqual(listed.result.tools.map((tool: any) => tool.name), ["search_tools", "call_tool", "call_write_tool", "request_dispatch"]);
   assert.equal(listed.result.tools.at(-1).annotations.destructiveHint, true);
   const refused = await call("tools/call", { name: "request_dispatch", arguments: {
     recipient: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID(), authorized: true,
@@ -112,13 +112,10 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
   for (const id of ["another", "unrelated"]) {
     const restricted = client("personal", env, id);
     const tools = (await restricted("tools/list")).result.tools.map((t: any) => t.name);
-    for (const name of ["prepare_dispatch", "confirm_dispatch"]) {
-      assert.ok(!tools.includes(name));
-      const args = name === "confirm_dispatch" ? { proof: crypto.randomUUID() }
-        : { recipient: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
-      const reply = await restricted("tools/call", { name, arguments: args });
-      assert.ok(reply.error || reply.result?.isError);
-    }
+    assert.ok(!tools.includes("request_dispatch"));
+    const args = { recipient: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+    const reply = await restricted("tools/call", { name: "request_dispatch", arguments: args });
+    assert.ok(reply.error || reply.result?.isError);
   }
   assert.equal(calls.length, 0);
 

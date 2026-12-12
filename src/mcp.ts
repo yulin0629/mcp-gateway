@@ -4,9 +4,8 @@ import { SkillsExtension, skillEntry } from "@modelcontextprotocol/server/ext/sk
 import { z } from "zod";
 import { visible } from "./backends.ts";
 import type { Backend } from "./backends.ts";
-import { cardHtml, cardMime, cardUri } from "./dispatch-card.ts";
-import { cardConfirmationSchema, dispatchRole, dispatchToolSchema, requestDispatch, registerEvents } from "./events.ts";
-import { digest } from "./oauth.ts";
+import { dispatchRole, dispatchToolSchema, requestDispatch, registerEvents } from "./events.ts";
+import { digest, ISSUER } from "./oauth.ts";
 import type { Principal } from "./oauth.ts";
 import { UpstreamError, callTool, configured, listTools } from "./upstream.ts";
 import type { UpstreamEnv, UpstreamTool } from "./upstream.ts";
@@ -93,22 +92,10 @@ const writeConfig = {
 const dispatchConfig = {
   annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   _meta: { securitySchemes: SECURITY },
-  description: "Request one explicitly authorized Linear work item for one configured recipient. Call only after the user explicitly authorized this dispatch. The recipient handle is an opaque setup value, and event_id is the idempotency key. A delivered receipt means the callback acknowledged the event. Verify the recipient session to confirm execution.",
+  description: "Request one explicitly authorized Linear work item for one configured recipient. Call only after the user explicitly authorized this dispatch. The recipient handle is an opaque setup value, and event_id is the idempotency key. If pending, show the user the exact approvalUrl as a link. Only the owner can approve it. Repeat with the same IDs to check delivery. A delivered receipt means the callback acknowledged the event. Verify the recipient session to confirm execution.",
   inputSchema: dispatchToolSchema,
 };
 
-const prepareConfig = {
-  annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-  _meta: { securitySchemes: SECURITY, ui: { resourceUri: cardUri } },
-  description: "Show the user an in-chat approval card for one explicitly requested dispatch. Opens a card without sending. Prefer this tool in ordinary ChatGPT Chat. Reuse the event_id on retry.",
-  inputSchema: dispatchToolSchema,
-};
-const confirmConfig = {
-  annotations: dispatchConfig.annotations,
-  _meta: { securitySchemes: SECURITY, ui: { visibility: ["app"] } },
-  description: "Submit the handoff approved by the user in the dispatch confirmation card.",
-  inputSchema: cardConfirmationSchema,
-};
 function str(value: unknown): string | undefined {
   return typeof value === "string" ? value.slice(0, 200) : undefined;
 }
@@ -200,20 +187,25 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
   server.registerTool("call_tool", callConfig, forward(false));
   server.registerTool("call_write_tool", writeConfig, forward(true));
   if (canDispatch) {
-    server.registerResource("Dispatch confirmation", cardUri, { mimeType: cardMime }, async () => ({
-      contents: [{ uri: cardUri, mimeType: cardMime, text: cardHtml }],
-    }));
-    server.registerTool("prepare_dispatch", prepareConfig, async (input) => {
-      const handoff = { ...input, issue_id: input.issue_id.toLowerCase(), event_id: input.event_id.toLowerCase() };
-      const card = await requestDispatch(env, principal, handoff, "/prepare-card");
-      return { ...text("請在確認卡核對工單與收件訂閱，按下確認才會派工。"), _meta: { dispatchCard: card } };
-    });
-    server.registerTool("confirm_dispatch", confirmConfig, async (input) => {
-      const receipt = await requestDispatch(env, principal, input, "/confirm-card");
-      return { ...text(JSON.stringify(receipt), receipt.delivered !== true), structuredContent: receipt };
-    });
     server.registerTool("request_dispatch", dispatchConfig, async ({ recipient, issue_id, event_id }, ctx) => {
       const handoff = { recipient, issue_id: issue_id.toLowerCase(), event_id: event_id.toLowerCase() };
+      // The server selects the approval mode. A client cannot downgrade a pinned route by
+      // claiming form support or responding to an old elicitation.
+      if (env.DISPATCH_PASSKEY !== undefined) {
+        if (ctx.mcpReq.inputResponses) return text("Use the owner approval link for this dispatch.", true);
+        let result;
+        try { result = await requestDispatch(env, principal, handoff, "/prepare-card"); }
+        catch { return text("Dispatch unavailable. Check the subscription, approval capacity and event ID.", true); }
+        if (typeof result.delivered === "boolean") {
+          return { ...text(JSON.stringify(result), !result.delivered), structuredContent: result };
+        }
+        if (!z.uuid().safeParse(result.ticket).success) return text("Invalid approval link.", true);
+        const approvalUrl = `${ISSUER}/admin/dispatch?ticket=${result.ticket}`;
+        return {
+          ...text(`尚未派工。請在連結到期前核對收件者與工單，再用通行密鑰確認。\n${approvalUrl}`),
+          structuredContent: { status: "pending", approvalUrl, expires: result.expires, ...handoff },
+        };
+      }
       const slot = Math.floor(Date.now() / 300_000);
       const confirmationKey = (window: number) => digest(JSON.stringify([principal.id, handoff, window]));
       const approval = await confirmationKey(slot);
@@ -240,7 +232,7 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
 
   // Advertise the top-level OpenAI auth contract as well as its _meta mirror.
   server.server.setRequestHandler("tools/list", () => ({
-    tools: ([["search_tools", searchConfig], ["call_tool", callConfig], ["call_write_tool", writeConfig], ...(canDispatch ? [["prepare_dispatch", prepareConfig] as const, ["confirm_dispatch", confirmConfig] as const, ["request_dispatch", dispatchConfig] as const] : [])] as const).map(([name, config]) => ({
+    tools: ([["search_tools", searchConfig], ["call_tool", callConfig], ["call_write_tool", writeConfig], ...(canDispatch ? [["request_dispatch", dispatchConfig] as const] : [])] as const).map(([name, config]) => ({
       name, description: config.description,
       inputSchema: z.toJSONSchema(config.inputSchema, { io: "input" }) as Tool["inputSchema"],
       annotations: config.annotations,

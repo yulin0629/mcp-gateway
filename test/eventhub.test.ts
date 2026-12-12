@@ -1,4 +1,5 @@
-import vm from "node:vm";
+import { createHash, generateKeyPairSync, sign as signAssertion } from "node:crypto";
+import { ISSUER } from "../src/oauth.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createMcpHandler } from "@modelcontextprotocol/server";
@@ -275,82 +276,76 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   t.diagnostic(JSON.stringify({ isolatedCallback: true, event, issue, started, received }));
 });
 
-test("ordinary Chat can prepare a card without elicitation and confirm only the displayed handoff once", async (t) => {
-  const { state, hub, oauth, post, input } = world(t);
+test("ordinary Chat cannot approve its own link, even with a fabricated form response", async (t) => {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const id = Buffer.from("owner-key").toString("base64url");
+  const pin = id + "." + publicKey.export({ format: "der", type: "spki" }).toString("base64url");
+  const config = { ...ENV, DISPATCH_PASSKEY: pin };
+  const { state, hub, oauth, post, input } = world(t, config);
   const recipient = "sub_111111111111111111111111";
   await post("/subscribe", input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} }));
   const ns = { idFromName: () => "events", get: () => ({ fetch: (url: string, init?: RequestInit) => hub.fetch(new Request(url, init)) }) };
-  const handler = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: ns, OAUTH_STATE: oauth }, { id: "sender", profile: "personal" }));
-  const rpc = async (method: string, name: string, params: Record<string, unknown>) => {
+  const handler = createMcpHandler(() => createServer({ ...config, EVENT_HUB: ns, OAUTH_STATE: oauth }, { id: "sender", profile: "personal" }));
+  const request = async (args: object, inputResponses?: object) => {
     const response = await handler.fetch(new Request("https://gateway.test/mcp", {
-      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method, "Mcp-Name": name },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } } }),
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "request_dispatch" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "request_dispatch", arguments: args, inputResponses,
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } } }),
     }));
     const raw = await response.text();
-    return JSON.parse(raw.split(/\r?\n/).filter(line => line.startsWith("data:")).at(-1)?.slice(5) ?? raw).result;
+    const result = JSON.parse(raw.split(/\r?\n/).filter(line => line.startsWith("data:")).at(-1)?.slice(5) ?? raw);
+    return result.result;
   };
-  const tool = (name: string, args: unknown) => rpc("tools/call", name, { name, arguments: args });
   const args = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
-  const card = await tool("prepare_dispatch", args);
-  const { proof } = card._meta.dispatchCard;
-  assert.ok(proof);
-  const { _meta, ...modelVisible } = card;
-  assert.ok(!JSON.stringify(modelVisible).includes(proof));
-  const another = await tool("prepare_dispatch", { ...args, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
-  const listed = await rpc("tools/list", "", {});
-  const uri = listed.tools.find((t: any) => t.name === "prepare_dispatch")._meta.ui.resourceUri;
-  assert.deepEqual(listed.tools.find((t: any) => t.name === "confirm_dispatch")._meta.ui.visibility, ["app"]);
-  const ui = await rpc("resources/read", uri, { uri });
-  assert.equal(ui.contents[0].mimeType, "text/html;profile=mcp-app");
-  const nodes = { button: { disabled: true, onclick: () => {} }, '#details': {textContent: ''}, '#status': {textContent: ''} };
-  const sent: any[] = [];
-  let receive: (event: any) => void;
-  const parent = { postMessage: (message: any) => sent.push(message) };
-  const message = (data: any) => receive({source: parent, origin: 'https://chatgpt.com', data: { jsonrpc: '2.0', ...data }});
-  const [markup, script] = ui.contents[0].text.split("<script>");
-  assert.match(markup, /<button type="button" disabled>確認送出<\/button>/);
-  vm.runInNewContext(script.split("</script>")[0], {
-    window: { parent, addEventListener: (_: string, fn: typeof receive) => { receive = fn; } },
-    document: { querySelector: (selector: keyof typeof nodes) => nodes[selector] },
-    setTimeout: () => 0, clearTimeout: () => {}, Date,
-  });
-  assert.equal(sent[0].method, 'ui/initialize');
-  message({id: 1, result: {protocolVersion: sent[0].params.protocolVersion, hostCapabilities: {serverTools: {}}}});
-  assert.equal(sent[1].method, 'ui/notifications/initialized');
-  message({method: 'ui/notifications/tool-result', params: card});
-  for (const id of Object.values(args)) assert.ok(nodes['#details'].textContent.includes(id));
-  assert.equal(nodes.button.disabled, false);
-  assert.equal(sent.length, 2);
-  nodes.button.onclick(); nodes.button.onclick();
-  assert.equal(sent.length, 3);
-  assert.equal(sent[2].method, 'tools/call');
-  assert.equal(sent[2].params.name, 'confirm_dispatch');
-  assert.equal(sent[2].params.arguments.proof, proof);
-  assert.equal((await tool("confirm_dispatch", { proof, issue_id: crypto.randomUUID() })).isError, true);
-  assert.equal((await tool("confirm_dispatch", { proof: crypto.randomUUID() })).isError, true);
-  assert.ok((await post("/confirm-card", { sender: "other", profile: "personal", proof })).error);
+  const prepare = async (fields = args) => {
+    const result = await request(fields);
+    assert.equal(result?.structuredContent?.status, "pending", JSON.stringify(result));
+    const link = new URL(result.structuredContent.approvalUrl);
+    assert.equal(link.origin + link.pathname, ISSUER + "/admin/dispatch");
+    const ticket = link.searchParams.get("ticket");
+    const { result: view } = await post("/view-card", { ticket });
+    for (const [field, value] of Object.entries(fields)) assert.equal(view[field], value);
+    return { ticket, challenge: view.challenge, expires: view.expires };
+  };
+  const first = await prepare();
+  assert.deepEqual(await prepare(), first);
+  assert.equal((await request({ ...args, issue_id: crypto.randomUUID() })).isError, true);
+  const second = await prepare({ ...args, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
+  const assertion = (challenge: string, flags = 5, origin = ISSUER) => {
+    const hash = (value: string) => createHash("sha256").update(value).digest();
+    const client = JSON.stringify({ type: "webauthn.get", challenge, origin, crossOrigin: false });
+    const auth = Buffer.concat([hash(new URL(ISSUER).hostname), Buffer.from([flags, 0, 0, 0, 0])]);
+    const signature = signAssertion("sha256", Buffer.concat([auth, hash(client)]), privateKey);
+    return { id, type: "public-key", rawId: id, clientExtensionResults: {}, response: {
+      clientDataJSON: Buffer.from(client).toString("base64url"), authenticatorData: auth.toString("base64url"), signature: signature.toString("base64url"),
+    } };
+  };
+  const confirm = (ticket: string, proof: object) => post("/confirm-card", { ticket, assertion: proof });
+  const proof = assertion(first.challenge);
+  assert.ok((await confirm(first.ticket, {})).error);
+  assert.ok((await confirm(first.ticket, assertion(first.challenge, 1))).error);
+  assert.ok((await confirm(first.ticket, assertion(first.challenge, 5, "https://other.test"))).error);
+  assert.ok((await confirm(second.ticket, proof)).error);
+  assert.ok((await confirm(first.ticket, { ...proof, id: "other" })).error);
+  assert.ok((await confirm(first.ticket, { ...proof, response: { ...proof.response, signature: "invalid" } })).error);
+  const formKey = createHash("sha256").update(JSON.stringify(["sender", args, Math.floor(Date.now() / 300_000)])).digest("base64url");
+  assert.ok((await request(args, { [formKey]: { action: "accept", content: { approve: true } } }))?.isError);
   const deliveries = () => state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME);
   assert.equal(deliveries().length, 0);
-  const clicked = sent[2].params;
-  const results = await Promise.all([tool(clicked.name, clicked.arguments), tool("confirm_dispatch", { proof })]);
-  const actualReceipt = results.find(result => result.structuredContent?.delivered);
-  assert.ok(actualReceipt);
-  message({id: sent[2].id, result: actualReceipt});
-  assert.match(nodes['#status'].textContent, /已收到送達回覆/);
-  message({method: 'ui/notifications/tool-result', params: another});
-  assert.equal(nodes.button.disabled, false);
-  message({method: 'ui/notifications/tool-result', params: {}});
-  assert.equal(nodes.button.disabled, true);
-  assert.equal(results.filter(r => r.isError).length, 1);
+  const results = await Promise.all([confirm(first.ticket, proof), confirm(first.ticket, proof)]);
+  assert.equal(results.filter(r => r.result?.delivered).length, 1);
+  assert.equal(results.filter(r => r.error).length, 1);
   assert.equal(deliveries().length, 1);
   assert.equal(deliveries()[0].body.eventId, args.event_id);
-  assert.equal(deliveries()[0].body.data.issue_id, args.issue_id);
-  const clock = t.mock.method(Date, "now", () => another._meta.dispatchCard.expires + 1);
-  assert.equal((await tool("confirm_dispatch", { proof: another._meta.dispatchCard.proof })).isError, true);
+  assert.deepEqual(deliveries()[0].body.data, { issue_id: args.issue_id });
+  assert.equal((await request(args)).structuredContent.duplicate, true);
+  const clock = t.mock.method(Date, "now", () => second.expires + 1);
+  assert.ok((await confirm(second.ticket, assertion(second.challenge))).error);
   clock.mock.restore();
-  const fresh = await tool("prepare_dispatch", { ...args, event_id: crypto.randomUUID() });
+  const fresh = await prepare({ ...args, event_id: crypto.randomUUID() });
   state.pairActive = false;
-  assert.equal((await tool("confirm_dispatch", { proof: fresh._meta.dispatchCard.proof })).isError, true);
+  assert.ok((await confirm(fresh.ticket, assertion(fresh.challenge))).error);
   assert.equal(deliveries().length, 1);
 });
 

@@ -134,6 +134,9 @@ test("the gate: only the owner's Access login, from the dashboard's own origin, 
   const requests: [string, RequestInit][] = [
     ["/admin", {}],
     ["/admin/webmcp.js", {}],
+    ["/admin/dispatch", {}],
+    ["/admin/dispatch.js", {}],
+    ["/admin/dispatch", { method: "POST", headers: json, body: "{}" }],
     ["/admin/api", {}],
     ["/admin/api/list_connectors", {}],
     ["/admin/api/revoke_connector", { method: "POST", headers: json, body: JSON.stringify({ grant }) }],
@@ -637,4 +640,23 @@ test("EventHub out of reach shows its section as unavailable, not as empty, and 
     assert.equal((await f.value("list_connectors") as Json[]).length, 2, name);
     assert.equal((await f.form("set_connector", { grant: a.grant, label: "Still works" })).status, 303, name);
   }
+});
+
+
+test("an owner may follow a dispatch link but only submit from the approval page", async () => {
+  const f = setup();
+  const path = "/admin/dispatch?ticket=" + crypto.randomUUID();
+  const navigation = { ...OWNER, "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate" };
+  const enrollment = await f.send("/admin/dispatch", { headers: navigation });
+  assert.equal(enrollment.status, 200);
+  assert.match(await enrollment.text(), /建立通行密鑰/);
+  assert.match(enrollment.headers.get("Content-Security-Policy")!, /frame-ancestors 'none'/);
+  assert.equal((await f.send(path, { headers: navigation })).status, 410);
+  assert.equal((await f.send(path, { headers: SERVICE })).status, 403);
+  for (const origin of ["https://other.test", "null", undefined]) {
+    const headers = { ...OWNER, "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) };
+    assert.equal((await f.send(path, { method: "POST", headers, body: "{}" })).status, 403);
+  }
+  const invalid = await f.send(path, { method: "POST", headers: { ...OWNER, Origin: ISSUER, "Content-Type": "application/json" }, body: "{}" });
+  assert.equal(invalid.status, 403);
 });
