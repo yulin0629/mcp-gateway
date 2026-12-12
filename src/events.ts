@@ -191,9 +191,9 @@ export async function sign(key: Uint8Array, id: string, timestamp: string, body:
   return `v1,${btoa(String.fromCharCode(...mac))}`;
 }
 
-type DeliveryError = "connection_refused" | "timeout" | "http_4xx" | "http_429" | "http_5xx" | "challenge_failed";
+type DeliveryError = "approval_expired" | "connection_refused" | "timeout" | "http_4xx" | "http_429" | "http_5xx" | "challenge_failed";
 type SigningRotation = { secret: string; until: number };
-async function post(sub: { id: string; url: string; secret: string; rotation?: SigningRotation }, messageId: string, payload: unknown, verify = false): Promise<{ ok: true; body: string } | { ok: false; reason: DeliveryError; retryAt?: number }> {
+async function post(sub: { id: string; url: string; secret: string; rotation?: SigningRotation }, messageId: string, payload: unknown, verify = false, deadline = Infinity): Promise<{ ok: true; body: string } | { ok: false; reason: DeliveryError; retryAt?: number }> {
   const key = validSecret(sub.secret);
   if (!key || !validCallback(sub.url)) return { ok: false, reason: "connection_refused" };
   const body = JSON.stringify(payload);
@@ -204,6 +204,7 @@ async function post(sub: { id: string; url: string; secret: string; rotation?: S
       const previous = validSecret(sub.rotation.secret);
       if (previous) signatures.push(await sign(previous, messageId, timestamp, body));
     }
+    if (Date.now() >= deadline) return { ok: false, reason: "approval_expired" };
     const response = await fetch(sub.url, {
       method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000), body,
       headers: { "Content-Type": "application/json", "webhook-id": messageId, "webhook-timestamp": timestamp,
@@ -309,6 +310,7 @@ interface Approval extends DispatchInput {
   expires: number;
   challenge: string;
   credential: string;
+  receipt: string;
 }
 
 interface DispatchRecord {
@@ -352,10 +354,11 @@ export class EventHub {
     const path = new URL(request.url).pathname;
     const body = await request.json() as Record<string, unknown>;
     if (path === "/subscribe" || path === "/prepare-card") {
-      const run = this.queue.then(() => path === "/subscribe"
+      const queue = path === "/subscribe" ? "subscriptionQueue" : "approvalQueue";
+      const run = this[queue].then(() => path === "/subscribe"
         ? this.subscribeNow(body as unknown as SubscribeInput)
         : this.prepareCard(body as unknown as DispatchInput));
-      this.queue = run.catch(() => undefined);
+      this[queue] = run.catch(() => undefined);
       return Response.json(await run);
     }
     if (path === "/view-card" || path === "/confirm-card") return Response.json(await this.card(body, path === "/confirm-card"));
@@ -387,7 +390,8 @@ export class EventHub {
   // and a Durable Object runs other requests while it waits on a fetch.
   // debt: ceiling: one slow receiver delays other subscribes by up to the 10 s fetch timeout;
   // upgrade: per-grant reservations if subscribes ever become frequent.
-  private queue: Promise<unknown> = Promise.resolve();
+  private subscriptionQueue: Promise<unknown> = Promise.resolve();
+  private approvalQueue: Promise<unknown> = Promise.resolve();
 
   // Covers the gap between consuming an approval and completing the callback. After an
   // isolate restart the durable attempt record controls recovery under a fresh signature.
@@ -497,15 +501,21 @@ export class EventHub {
       }
       return { result: { ticket: key.slice("card:".length), expires: card.expires, previous } };
     }
-    if (!stored && (await this.storage.list({ prefix: "dispatch:" })).size >= MAX_DISPATCH_RECEIPTS) {
-      return { error: { code: INVALID_PARAMS, message: "Dispatch receipt limit reached; try after expiry" } };
+    if (!stored) {
+      // One slot per distinct event across pending, in-flight and completed handoffs.
+      const slots = new Set([...pending.values()].map(card => card.receipt));
+      for (const id of this.sending.keys()) slots.add(id);
+      for (const id of (await this.storage.list({ prefix: "dispatch:" })).keys()) slots.add(id);
+      if (slots.size >= MAX_DISPATCH_RECEIPTS) {
+        return { error: { code: INVALID_PARAMS, message: "Dispatch receipt limit reached; try after expiry" } };
+      }
     }
     if (pending.size >= MAX_DISPATCH_RECEIPTS) {
       return { error: { code: INVALID_PARAMS, message: "Too many pending confirmations" } };
     }
     const ticket = crypto.randomUUID();
     const expires = Math.min(sub.expires, Date.now() + 300_000);
-    const approval: Approval = { ...input, receiver: sub.principal, expires, challenge: webauthn.randomChallenge(), credential: pin };
+    const approval: Approval = { ...input, receiver: sub.principal, expires, challenge: webauthn.randomChallenge(), credential: pin, receipt: key };
     await this.schedule(expires);
     await this.storage.put(`card:${ticket}`, approval);
     return { result: { ticket, expires, previous } };
@@ -531,7 +541,7 @@ export class EventHub {
       await webauthn.verifyAuthentication(assertion.data, { id, publicKey, algorithm: "ES256", transports: [] },
         { origin: ISSUER, challenge, userVerified: true });
     } catch { return denied; }
-    const receipt = await receiptKey(card);
+    const receipt = card.receipt;
     if (expires <= Date.now() || this.sending.has(receipt)) return denied;
     this.sending.set(receipt, card);
     try {
@@ -576,17 +586,20 @@ export class EventHub {
         : { lastError: record.error, failedSince: current.failedSince ?? new Date().toISOString() };
       await this.storage.put(key, { ...current, ...patch });
     };
+    const deadline = "expires" in input ? input.expires : Infinity;
     record.error = "unconfirmed";
     while (record.attempts < DISPATCH_RETRY_DELAYS_MS.length) {
       await wait(DISPATCH_RETRY_DELAYS_MS[record.attempts]);
       const target = await this.activeRoute(input);
       if (!target) { record.error = "inactive"; break; }
+      if (Date.now() >= deadline) { record.error = "approval_expired"; break; }
       // Reserve this attempt before network I/O. A caller retry after interruption uses the remaining budget.
       record.attempts++;
       await this.storage.put(dedupeKey, record);
-      const sent = await post(target, record.eventId, event);
+      const sent = await post(target, record.eventId, event, false, deadline);
       if (sent.ok) { record.status = "delivered"; delete record.error; break; }
       record.error = sent.reason;
+      if (sent.reason === "approval_expired") record.attempts--;
       if (!retryable(sent.reason)) break;
       if (sent.retryAt) {
         if (sent.retryAt >= record.expires) break;

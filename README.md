@@ -51,8 +51,8 @@ Call `request_dispatch` only on explicit instruction, with that ID as `recipient
 With the passkey pinned, the tool returns a pending approval link. Show the owner that link and the three
 IDs in chat. The link expires within five minutes. Opening it only displays the stored handoff.
 The owner checks all three IDs and approves with the pinned passkey. The gateway verifies the signature,
-user verification, origin, and one-time challenge before sending. While delivery is in progress the tool reports `sending`. A repeated tool call after successful
-delivery returns the recorded receipt. A failed delivery can be retried with a fresh approval after
+user verification, origin, and one-time challenge before sending. During delivery the tool reports
+`sending`. A repeated tool call after successful delivery returns the recorded receipt. A failed delivery can be retried with a fresh approval after
 any `retryAfter` deadline.
 
 The signed event carries the issue UUID. The Dot reads the issue through its own Linear grant.
@@ -62,7 +62,7 @@ three total attempts. When a transient response specifies a future retry time, t
 `retryAfter`; retry the same event ID after that time. While the route is active, a duplicate request returns its recorded result for 24 hours (up to 256 retained receipts); after a failed result, a confirmed retry with the same event ID starts a new three-attempt budget. An inactive route cannot confirm a previous delivery. If the receiver accepts
 a request but its acknowledgement is lost, another copy can arrive with the same event ID. Before applying
 a side effect the receiver must recognize that ID, for example from a receipt on the same Linear issue.
-A successful tool result means the callback acknowledged delivery. Check the Dot session separately.
+Only `delivered: true` confirms callback acknowledgement. Check the Dot session separately for execution.
 
 To disable dispatch, remove either pairing variable. Before restoring a Worker version that predates dispatch,
 delete its dispatch subscriptions from the admin dashboard. Existing tool watches use their original IDs.

@@ -52,9 +52,14 @@ const statusLine = document.querySelector('[role="status"]');
 const bytes = value => Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
 const time = document.querySelector("time");
 if (time) time.textContent = new Date(time.textContent).toLocaleString();
+if (typeof window.PublicKeyCredential?.prototype.toJSON !== "function") {
+  button.disabled = true;
+  statusLine.textContent = "此瀏覽器缺少通行密鑰支援，請使用新版瀏覽器開啟。";
+}
 button.onclick = async () => {
   button.disabled = true;
   statusLine.textContent = "請在裝置上確認。";
+  let submitted = false;
   try {
     if (button.id === "enroll") {
       const credential = await navigator.credentials.create({ publicKey: {
@@ -75,18 +80,25 @@ button.onclick = async () => {
     } });
     const body = JSON.stringify(assertion.toJSON());
     statusLine.textContent = "正在確認傳送結果…";
+    submitted = true;
     const response = await fetch(location.href, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body, redirect: "error",
+      method: "POST", headers: { "Content-Type": "application/json" }, body, redirect: "error", referrerPolicy: "same-origin",
     });
+    if (response.status === 403) {
+      statusLine.textContent = "這次確認遭拒。請回到原對話核對事件狀態。";
+      return;
+    }
     if (!response.ok) throw new Error();
     const receipt = await response.json();
     statusLine.textContent = receipt.delivered === true
       ? "接收端已回應。請到原工單查看執行結果。"
       : "尚未確認送達。請回原對話使用相同事件編號查詢。";
   } catch {
-    statusLine.textContent = button.id === "enroll"
-      ? "未能建立通行密鑰。請使用支援通行密鑰的瀏覽器再試一次。"
-      : "未取得送達確認。請回原對話使用相同事件編號查詢或重試。";
+    if (submitted) {
+      statusLine.textContent = "未取得送達確認。請回原對話使用相同事件編號查詢。";
+      return;
+    }
+    statusLine.textContent = "未完成裝置驗證，請再試一次。";
     button.disabled = false;
   }
 };

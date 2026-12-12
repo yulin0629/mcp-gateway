@@ -362,8 +362,9 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   const signature = createHmac("sha256", "k".repeat(32)).update([args.event_id, headers.get("webhook-timestamp"), raw].join(".")).digest("base64");
   assert.equal(headers.get("webhook-signature"), "v1," + signature);
   assert.equal((await request(args)).structuredContent.duplicate, true);
-  const clock = t.mock.method(Date, "now", () => started + 301_000);
+  const clock = t.mock.method(Date, "now", () => second.expires + 1);
   assert.ok((await confirm(second.ticket, assertion(second.challenge))).error);
+  await hub.alarm();
   clock.mock.restore();
   for (let i = 0; i < 256; i++) await storage.put("card:old" + i, { expires: started - 1 });
   const fresh = await prepare({ ...args, event_id: crypto.randomUUID() });
@@ -384,7 +385,16 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   assert.equal(again.previous.attempts, 1);
   assert.equal(deliveries().length, 2);
   after.mock.restore();
-  for (let i = 0; i < 256; i++) await storage.put("dispatch:other" + i, { expires: started + 600_000 });
+  const last = await prepare({ ...args, event_id: crypto.randomUUID() });
+  let now = last.expires - 100;
+  const deadline = t.mock.method(Date, "now", () => now);
+  state.receiver = () => { now = last.expires + 1; return new Response(null, { status: 503 }); };
+  const timeout = await confirm(last.ticket, assertion(last.challenge));
+  deadline.mock.restore();
+  assert.equal(timeout.result.attempts, 1, "the approval cannot start another delivery after expiry");
+  const used = (await storage.list({ prefix: "dispatch:" })).size;
+  for (let i = used; i < 255; i++) await storage.put("dispatch:other" + i, { expires: started + 600_000 });
+  await prepare({ ...args, event_id: crypto.randomUUID() });
   assert.equal((await request({ ...args, event_id: crypto.randomUUID() })).isError, true);
 });
 

@@ -654,11 +654,20 @@ test("an owner may follow a dispatch link but only submit from the approval page
   assert.equal((await f.send(path, { headers: navigation })).status, 410);
   assert.equal((await f.send(path, { headers: SERVICE })).status, 403);
   const receipt = { delivered: true, eventId: crypto.randomUUID() };
-  const accepted = setup({ EVENT_HUB: { idFromName: () => "events", get: () => ({ fetch: async () => Response.json({ result: receipt }) }) } });
+  const ticket = new URL(ISSUER + path).searchParams.get("ticket");
+  const assertion = { id: "owner-assertion" };
+  const submitted: unknown[] = [];
+  const accepted = setup({ EVENT_HUB: { idFromName: () => "events", get: () => ({
+    fetch: async (url: string, init: RequestInit) => {
+      submitted.push({ path: new URL(url).pathname, body: JSON.parse(String(init.body)) });
+      return Response.json({ result: receipt });
+    },
+  }) } });
   for (const origin of ["https://other.test", "null", undefined, ISSUER]) {
     const headers = { ...OWNER, "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) };
-    const response = await accepted.send(path, { method: "POST", headers, body: "{}" });
+    const response = await accepted.send(path, { method: "POST", headers, body: JSON.stringify(assertion) });
     assert.equal(response.status, origin === ISSUER ? 200 : 403);
     if (origin === ISSUER) assert.deepEqual(await response.json(), receipt);
   }
+  assert.deepEqual(submitted, [{ path: "/confirm-card", body: { ticket, assertion } }]);
 });
