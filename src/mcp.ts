@@ -193,7 +193,7 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
       const pinned = env.DISPATCH_PASSKEY !== undefined;
       if (pinned && responses) return text("Use the owner approval link for this dispatch.", true);
       if (!pinned && !z.object({ "io.modelcontextprotocol/clientCapabilities": z.object({
-        elicitation: z.object({ form: z.object({}) }),
+        elicitation: z.union([z.strictObject({}), z.object({ form: z.object({}) })]),
       }) }).safeParse(ctx.mcpReq.envelope).success) return text("Dispatch requires form support.", true);
 
       let result;

@@ -320,6 +320,7 @@ interface DispatchRecord {
   issueId: string;
   recipient: string;
   retryAt?: number;
+  lastFailure?: { attempts: number; error: DeliveryError };
   timestamp: string;
   status: "pending" | "delivered" | "failed";
   attempts: number;
@@ -487,7 +488,7 @@ export class EventHub {
       return { result: { eventId: stored.eventId, delivered: false, attempts: stored.attempts,
         error: stored.error, retryAfter: new Date(stored.retryAt).toISOString() } };
     }
-    const previous = stored ? { attempts: stored.attempts, error: stored.error } : undefined;
+    const previous = stored?.lastFailure ?? (stored ? { attempts: stored.attempts, error: stored.error } : undefined);
     const inFlight = this.sending.get(key);
     if (inFlight) {
       if (inFlight.issue_id !== input.issue_id || inFlight.recipient !== input.recipient) {
@@ -624,7 +625,7 @@ export class EventHub {
       if (current?.eventName !== DISPATCH_EVENT_NAME || current.principal !== this.env.DISPATCH_RECEIVER_GRANT ||
           current.profile !== input.profile || current.expires <= Date.now()) return;
       const patch = record.status === "delivered" ? { lastDeliveryAt: new Date().toISOString(), lastError: null, failedSince: undefined }
-        : { lastError: record.error, failedSince: current.failedSince ?? new Date().toISOString() };
+        : { lastError: record.lastFailure?.error ?? record.error, failedSince: current.failedSince ?? new Date().toISOString() };
       await this.storage.put(key, { ...current, ...patch });
     };
     const deadline = Math.min(record.expires, input.expires);
@@ -638,9 +639,14 @@ export class EventHub {
       record.attempts++;
       await this.storage.put(dedupeKey, record);
       const sent = await post(target, record.eventId, event, false, deadline);
-      if (sent.ok) { record.status = "delivered"; delete record.error; break; }
+      if (sent.ok) { record.status = "delivered"; delete record.error; delete record.lastFailure; break; }
       record.error = sent.reason;
       if (sent.reason === "approval_expired") record.attempts--;
+      else {
+        // The approval can expire or the isolate can stop before the next POST.
+        // Keep the last callback failure separate from the reservation or stop reason.
+        record.lastFailure = { attempts: record.attempts, error: sent.reason };
+      }
       if (!retryable(sent.reason)) break;
       if (sent.retryAt) {
         // Respect a longer deadline for the entire remaining lifetime of this receipt.

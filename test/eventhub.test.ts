@@ -256,12 +256,12 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   const sender = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace }, { id: "sender", profile: "personal" }), { legacy: "stateless" });
   const issue = crypto.randomUUID();
   const event = crypto.randomUUID();
-  const dispatch = async (inputResponses?: Record<string, unknown>, issue_id = issue, event_id = event) => {
+  const dispatch = async (inputResponses?: Record<string, unknown>, issue_id = issue, event_id = event, elicitation: object = { form: {} }) => {
     const response = await sender.fetch(new Request("https://gateway.test/mcp", {
       method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
         "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "request_dispatch" },
       body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "request_dispatch", inputResponses,
-        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": { elicitation: { form: {} } } },
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": { elicitation } },
         arguments: { recipient: subscribed.result.id, issue_id, event_id } } }),
     }));
     const raw = await response.text();
@@ -285,6 +285,14 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   assert.equal(deliveries[0].body.eventId, event);
   assert.deepEqual(deliveries[0].body.data, { issue_id: issue });
   t.diagnostic(JSON.stringify({ isolatedCallback: true, event, issue, started, received }));
+
+  const legacyId = crypto.randomUUID();
+  assert.equal((await dispatch(undefined, issue, legacyId, { url: {} })).isError, true);
+  const bare = await dispatch(undefined, issue, legacyId, {});
+  assert.equal(bare.resultType, "input_required");
+  const legacyKey = Object.keys(bare.inputRequests)[0];
+  const legacyReply = await dispatch({ [legacyKey]: approval[key] }, issue, legacyId, {});
+  assert.equal(legacyReply.structuredContent.delivered, true);
 
   const retryId = crypto.randomUUID();
   const retry = async (answer?: Record<string, unknown>) => dispatch(answer, issue, retryId);
@@ -430,13 +438,19 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   assert.equal(again.previous.attempts, 1);
   assert.equal(deliveries().length, 2);
   after.mock.restore();
-  const last = await prepare({ ...args, event_id: crypto.randomUUID() });
+  const late = { ...args, event_id: crypto.randomUUID() };
+  const last = await prepare(late);
   let now = last.expires - 100;
   const deadline = t.mock.method(Date, "now", () => now);
   state.receiver = () => { now = last.expires + 1; return new Response(null, { status: 503 }); };
   const timeout = await confirm(last.ticket, assertion(last.challenge));
   deadline.mock.restore();
   assert.equal(timeout.result.attempts, 1, "the approval cannot start another delivery after expiry");
+  await t.test("expiry stops retries without blaming the callback for expiry", async () => {
+    assert.equal(timeout.result.error, "approval_expired");
+    assert.equal(storage.map.get("sub:" + recipient).lastError, "http_5xx");
+    assert.deepEqual((await request(late)).structuredContent.previous, { attempts: 1, error: "http_5xx" });
+  });
   const interrupted = { ...args, event_id: crypto.randomUUID() };
   const recordId = "dispatch:" + createHash("sha256").update(JSON.stringify(["sender", interrupted.event_id])).digest("base64url");
   const expires = Date.now() + 65_000;
@@ -458,6 +472,22 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
     const pending = (await request(job)).structuredContent;
     assert.deepEqual(pending.previous, { attempts: 0, error: "unconfirmed" });
     assert.notEqual(new URL(pending.approvalUrl).searchParams.get("ticket"), card.ticket);
+  });
+
+  await t.test("interruption after a retry reservation retains the last callback outcome", async (sub) => {
+    const job = { ...args, event_id: crypto.randomUUID() };
+    const first = await prepare(job);
+    state.receiver = () => new Response(null, { status: 400 });
+    assert.equal((await confirm(first.ticket, assertion(first.challenge))).result.error, "http_4xx");
+    const retry = await prepare(job);
+    const put = storage.put.bind(storage);
+    const interruption = sub.mock.method(storage, "put", async (key: string, value: any) => {
+      await put(key, value);
+      if (key.startsWith("dispatch:")) throw new Error("interrupted");
+    });
+    await assert.rejects(confirm(retry.ticket, assertion(retry.challenge)), /interrupted/);
+    interruption.mock.restore();
+    assert.deepEqual((await request(job)).structuredContent.previous, { attempts: 1, error: "http_4xx" });
   });
 
   await t.test("a retry expiring before the first POST preserves the last delivery failure", async (sub) => {
