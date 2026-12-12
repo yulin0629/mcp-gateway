@@ -514,7 +514,7 @@ export class EventHub {
       return { error: { code: INVALID_PARAMS, message: "Too many pending confirmations" } };
     }
     const ticket = crypto.randomUUID();
-    const expires = Math.min(sub.expires, Date.now() + 300_000);
+    const expires = Math.min(sub.expires, stored?.expires ?? Infinity, Date.now() + 300_000);
     const approval: Approval = { ...input, receiver: sub.principal, expires, challenge: webauthn.randomChallenge(), credential: pin, receipt: key };
     await this.schedule(expires);
     await this.storage.put(`card:${ticket}`, approval);
@@ -567,7 +567,10 @@ export class EventHub {
       expires: now + TTL_MS, status: "pending", attempts: 0 };
     // A confirmed retry of a failed handoff gets a new attempt budget under the same event ID,
     // so a receiver that already has it can still deduplicate.
-    const reopened = record.status === "failed" && !(record.retryAt && record.retryAt > now);
+    // An interrupted last attempt has no acknowledgement. A fresh owner signature
+    // permits a retry with the original event ID, just as for a recorded failure.
+    const interrupted = "expires" in input && record.status === "pending" && record.attempts >= DISPATCH_RETRY_DELAYS_MS.length;
+    const reopened = (record.status === "failed" || interrupted) && !(record.retryAt && record.retryAt > now);
     if (reopened) { record.status = "pending"; record.attempts = 0; delete record.error; }
     const receipt = () => ({ result: { eventId: record.eventId, delivered: record.status === "delivered", duplicate: !!previous && !reopened,
       attempts: record.attempts, ...(record.retryAt ? { retryAfter: new Date(record.retryAt).toISOString() } : {}), ...(record.error ? { error: record.error } : {}) } });

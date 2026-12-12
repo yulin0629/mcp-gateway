@@ -277,7 +277,7 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   t.diagnostic(JSON.stringify({ isolatedCallback: true, event, issue, started, received }));
 });
 
-test("ordinary Chat cannot approve its own link, even with a fabricated form response", async (t) => {
+test("ordinary Chat cannot approve its own link, even with a fabricated form response", { timeout: 15_000 }, async (t) => {
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const id = Buffer.from("owner-key").toString("base64url");
   const pin = id + "." + publicKey.export({ format: "der", type: "spki" }).toString("base64url");
@@ -345,9 +345,13 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   const received = Promise.withResolvers<void>();
   state.receiver = () => { received.resolve(); return waiting.promise; };
   const submitted = Promise.all([confirm(first.ticket, proof), confirm(first.ticket, proof)]);
-  await received.promise;
-  const during = (await request(args)).structuredContent;
-  waiting.resolve(new Response(null, { status: 204 }));
+  let during;
+  try {
+    await received.promise;
+    during = (await request(args)).structuredContent;
+  } finally {
+    waiting.resolve(new Response(null, { status: 204 }));
+  }
   const results = await submitted;
   assert.equal(during.status, "sending");
   assert.equal(during.approvalUrl, undefined);
@@ -359,7 +363,9 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   const { headers, raw, url } = deliveries()[0];
   assert.equal(url, "https://receiver.example.com/hook");
   assert.equal(headers.get("webhook-id"), args.event_id);
-  const signature = createHmac("sha256", "k".repeat(32)).update([args.event_id, headers.get("webhook-timestamp"), raw].join(".")).digest("base64");
+  const timestamp = Number(headers.get("webhook-timestamp"));
+  assert.ok(Number.isInteger(timestamp) && timestamp >= Math.floor(started / 1000) && timestamp <= Math.floor(Date.now() / 1000));
+  const signature = createHmac("sha256", "k".repeat(32)).update([args.event_id, timestamp, raw].join(".")).digest("base64");
   assert.equal(headers.get("webhook-signature"), "v1," + signature);
   assert.equal((await request(args)).structuredContent.duplicate, true);
   const clock = t.mock.method(Date, "now", () => second.expires + 1);
@@ -392,6 +398,16 @@ test("ordinary Chat cannot approve its own link, even with a fabricated form res
   const timeout = await confirm(last.ticket, assertion(last.challenge));
   deadline.mock.restore();
   assert.equal(timeout.result.attempts, 1, "the approval cannot start another delivery after expiry");
+  const interrupted = { ...args, event_id: crypto.randomUUID() };
+  const recordId = "dispatch:" + createHash("sha256").update(JSON.stringify(["sender", interrupted.event_id])).digest("base64url");
+  const expires = Date.now() + 65_000;
+  await storage.put(recordId, { eventId: interrupted.event_id, issueId: args.issue_id, recipient, expires,
+    timestamp: new Date().toISOString(), status: "pending", attempts: 3, error: "unconfirmed" });
+  const recovery = await prepare(interrupted);
+  assert.equal(recovery.expires, expires);
+  state.receiver = echo;
+  const recovered = await confirm(recovery.ticket, assertion(recovery.challenge));
+  assert.equal(recovered.result.delivered, true);
   const used = (await storage.list({ prefix: "dispatch:" })).size;
   for (let i = used; i < 255; i++) await storage.put("dispatch:other" + i, { expires: started + 600_000 });
   await prepare({ ...args, event_id: crypto.randomUUID() });

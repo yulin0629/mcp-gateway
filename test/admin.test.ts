@@ -663,6 +663,10 @@ test("an owner may follow a dispatch link but only submit from the approval page
       return Response.json({ result: receipt });
     },
   }) } });
+  for (const caller of [{}, SERVICE]) {
+    const headers = { ...caller, Origin: ISSUER, "Content-Type": "application/json" };
+    assert.equal((await accepted.send(path, { method: "POST", headers, body: JSON.stringify(assertion) })).status, 403);
+  }
   for (const origin of ["https://other.test", "null", undefined, ISSUER]) {
     const headers = { ...OWNER, "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) };
     const response = await accepted.send(path, { method: "POST", headers, body: JSON.stringify(assertion) });
