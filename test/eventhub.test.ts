@@ -229,7 +229,7 @@ test("dispatch delivers immediately to one authorized recipient and deduplicates
 });
 
 test("the MCP event contract lists and subscribes to dispatch.requested without touching a backend", async (t) => {
-  const { state, storage, hub, oauth } = world(t);
+  const { state, storage, hub, oauth, send } = world(t);
   const namespace = { idFromName: () => "events", get: () => ({ fetch: (url: string, init?: RequestInit) => hub.fetch(new Request(url, init)) }) };
   const handler = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace, OAUTH_STATE: oauth }, { id: "p1", profile: "personal" }), { legacy: "stateless" });
   let id = 0;
@@ -293,6 +293,19 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   const legacyReply = await dispatch({ [legacyKey]: approval[key] }, issue, legacyId, {});
   assert.equal(legacyReply.structuredContent.delivered, true);
 
+  const chatId = crypto.randomUUID();
+  const chat = (id = issue) => dispatch(undefined, id, chatId, { url: {} });
+  assert.equal((await chat()).isError, true);
+  const fields = { recipient: subscribed.result.id, issue_id: issue.toUpperCase(), event_id: chatId.toUpperCase() };
+  assert.equal((await send("/authorize-dispatch", fields)).result.status, "authorized");
+  assert.equal((await chat(crypto.randomUUID())).isError, true);
+  assert.equal((await dispatch(undefined, issue, chatId)).isError, true, "native forms cannot obtain a preauthorized ticket");
+  assert.equal(state.hooks.filter(h => h.body.eventId === chatId).length, 0);
+  const race = await Promise.all([chat(), chat()]);
+  assert.ok(race.some(r => r.structuredContent?.delivered));
+  assert.equal((await chat()).structuredContent.duplicate, true);
+  assert.equal(state.hooks.filter(h => h.body.eventId === chatId).length, 1);
+
   const retryId = crypto.randomUUID();
   const retry = async (answer?: Record<string, unknown>) => dispatch(answer, issue, retryId);
   const retryKey = Object.keys((await retry()).inputRequests)[0];
@@ -305,6 +318,67 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   const fresh = Object.keys((await retry()).inputRequests)[0];
   assert.notEqual(fresh, retryKey);
   assert.equal(JSON.parse((await retry({ [fresh]: approved[retryKey] })).content[0].text).delivered, true);
+});
+
+test("one-shot dispatch checks the pair, target, expiry, subscription replacement and failed delivery", async (t) => {
+  const { input, send, state } = world(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const recipient = "sub_111111111111111111111111";
+  const other = "sub_222222222222222222222222";
+  const subscribe = (id: string) => send("/subscribe", input(id, { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  await subscribe(recipient);
+  await subscribe(other);
+  const fields = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  const approve = async () => {
+    fields.event_id = crypto.randomUUID();
+    assert.equal((await send("/authorize-dispatch", fields)).result.status, "authorized");
+  };
+  const redeem = (over = {}) => send("/authorized-dispatch", { ...fields, sender: "sender", profile: "personal", ...over });
+  const deliveries = () => state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME);
+  await approve();
+  for (const over of [{ recipient: other }, { sender: "p1" }, { event_id: crypto.randomUUID() }, { profile: "work" }]) {
+    assert.ok((await redeem(over)).error);
+  }
+  now += 300_000;
+  assert.ok((await redeem()).error);
+  await approve();
+  state.pairActive = false;
+  assert.ok((await redeem()).error);
+  state.pairActive = true;
+  await approve();
+  await send("/unsubscribe", { id: recipient });
+  await subscribe(recipient);
+  assert.ok((await redeem()).error);
+  await approve();
+  await send("/unsubscribe-grant", { principal: "sender" });
+  assert.ok((await redeem()).error);
+  assert.equal(deliveries().length, 0);
+  await approve();
+  await subscribe(recipient);
+  state.receiver = () => new Response(null, { status: 400 });
+  assert.equal((await redeem()).result.error, "http_4xx");
+  assert.ok((await redeem()).error, "failure requires new approval");
+  assert.equal(deliveries().length, 1);
+});
+
+test("recreating a subscription cannot revive an in-flight retry", async (t) => {
+  const { input, send, state } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  const sub = input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} });
+  await send("/subscribe", sub);
+  const fields = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  await send("/authorize-dispatch", fields);
+  state.receiver = async () => {
+    await send("/unsubscribe", { id: recipient });
+    state.receiver = echo;
+    await send("/subscribe", sub);
+    return new Response(null, { status: 503 });
+  };
+  const sent = await send("/authorized-dispatch", { ...fields, sender: "sender", profile: "personal" });
+  assert.equal(sent.result.attempts, 1);
+  assert.equal(sent.result.error, "inactive");
+  assert.equal(state.hooks.filter(h => h.body.eventId === fields.event_id).length, 1);
 });
 
 test("a deployment retaining the retired binding allows renewal but never offers a form", async (t) => {

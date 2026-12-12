@@ -514,6 +514,15 @@ export class OAuthState {
           if (!Array.isArray(subscriptions)) throw new Error("EventHub: unreadable answer");
           return subscriptions as SubscriptionView[];
         },
+        authorize: async (recipient, issue_id, event_id) => {
+          const { result, invalid } = await this.hub("/authorize-dispatch", { recipient, issue_id, event_id });
+          if (invalid) return fail("invalid", "Check the subscription, issue UUID and event UUID.");
+          if (!result || typeof result !== "object" || !("status" in result) || result.status !== "authorized" ||
+              !("expires" in result) || typeof result.expires !== "number") {
+            return fail("conflict", "Cannot authorize this handoff. Check the active pair, subscription and existing event status.");
+          }
+          return ok({ status: "authorized" as const, expires: result.expires });
+        },
         remove: async (id: SubscriptionId) => (await this.hub("/unsubscribe", { id })).removed === true ? ok({ removed: id }) : fail("not_found", "subscription: no such subscription"),
       },
       probe: (id, options) => this.probe(id, options),

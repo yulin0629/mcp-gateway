@@ -96,7 +96,7 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
       idFromName: () => "events",
       get: () => ({ fetch: async (url: string, init?: RequestInit) => {
         calls.push({ path: new URL(url).pathname, body: JSON.parse(String(init?.body)) });
-        return Response.json({ result: { eventId: "15378e50-e189-4648-ad3a-fcf44f1de01e", delivered: true, duplicate: false, attempts: 1 } });
+        return Response.json({ error: { code: -32602, message: "Owner authorization required" } });
       } }),
     },
   };
@@ -119,8 +119,7 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
     const reply = await restricted("tools/call", { name: "request_dispatch", arguments: valid });
     assert.ok(reply.error || reply.result?.isError);
   }
-  assert.equal(calls.length, 0);
-
+  assert.deepEqual(calls, [{ path: "/authorized-dispatch", body: { ...valid, sender: "p1", profile: "personal" } }]);
 });
 
 test("work and all profiles reach the work backend", async (t) => {

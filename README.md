@@ -25,12 +25,13 @@ for shell on the owner's machines (see below).
 
 ## Dispatch a Linear issue
 
-Dispatch requires a trusted MCP client that presents a confirmation form to the user.
-The gateway relies on that client to enforce the click. A client without form support cannot
-dispatch. Do not pair an untrusted client or let a receiving agent approve its own handoffs.
+Each dispatch needs either confirmation in a trusted MCP form or a single-use authorization
+from the owner in the existing Access-protected dashboard. A paired OAuth grant alone cannot
+preauthorize a dispatch. Only pair trusted clients that enforce user confirmation when they
+declare form support. Do not let a receiving agent approve its own handoffs.
 
 On upgrade, the retired `DISPATCH_PASSKEY` binding blocks sending while subscriptions can still
-renew. Remove it only after verifying that the paired sender is a trusted form client.
+renew. Remove it only after verifying that the paired sender is a trusted client.
 
 Dispatch is disabled by default. After owner approval, set the Worker variables `DISPATCH_SENDER_GRANT`
 and `DISPATCH_RECEIVER_GRANT` to connector IDs from the admin dashboard: active grants on `/mcp` with the
@@ -43,9 +44,15 @@ The receiver renews before `refreshBefore` (up to 24 hours). Save the verified s
 Call `request_dispatch` only on explicit instruction, with that ID as `recipient`, the Linear issue UUID as
 `issue_id` and a fresh UUID as `event_id`. Reuse all three IDs on retry.
 
-Check all three IDs in the in-chat confirmation form. Its single-use ticket expires within five
-minutes. During delivery the tool reports `sending`. After a failure, wait until any `retryAfter`
-deadline and approve a fresh form for the same event.
+For a client with MCP forms, check all three IDs in the in-chat confirmation form.
+For a client without forms, first use **單次核准派工** under **事件訂閱** in the dashboard
+(`POST /admin/api/authorize_dispatch` with `subscription`, `issue_id` and `event_id`).
+This authorizes only those IDs and sends nothing. The paired sender must call the tool with
+the same IDs within five minutes. Anyone with that grant and those IDs can redeem the approval.
+Do not give the sender dashboard access. Deleting the subscription cancels unused approvals.
+
+Both methods expire within five minutes. After a failure, wait until any `retryAfter` deadline
+and obtain fresh approval for the same event. Repeating a successful call returns the receipt.
 
 The signed event carries the issue UUID. The Dot reads the issue through its own Linear grant.
 

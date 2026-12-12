@@ -91,7 +91,7 @@ const writeConfig = {
 const dispatchConfig = {
   annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   _meta: { securitySchemes: SECURITY },
-  description: "Request one explicitly authorized Linear work item for one configured recipient. Call only after the user explicitly authorized this dispatch. The recipient handle is an opaque setup value, and event_id is the idempotency key. Requires confirmation in a trusted MCP client supporting forms. Repeat with the same IDs to check delivery. A delivered receipt means the callback acknowledged the event. Verify the recipient session to confirm execution.",
+  description: "Request one explicitly authorized Linear work item for one configured recipient. Call only after the user explicitly authorized this dispatch. The recipient handle is an opaque setup value, and event_id is the idempotency key. Confirm in a trusted MCP form or have the owner preauthorize these exact IDs in the Gateway dashboard for clients without forms. Repeat with the same IDs to check delivery. A delivered receipt means the callback acknowledged the event. Verify the recipient session to confirm execution.",
   inputSchema: dispatchToolSchema,
 };
 
@@ -189,20 +189,20 @@ export async function createServer(env: UpstreamEnv, principal: Principal): Prom
     server.registerTool("request_dispatch", dispatchConfig, async ({ recipient, issue_id, event_id }, ctx) => {
       const handoff = { recipient, issue_id: issue_id.toLowerCase(), event_id: event_id.toLowerCase() };
       const responses = ctx.mcpReq.inputResponses;
-      if (!z.object({ "io.modelcontextprotocol/clientCapabilities": z.object({
+      const forms = z.object({ "io.modelcontextprotocol/clientCapabilities": z.object({
         elicitation: z.union([z.strictObject({}), z.object({ form: z.object({}) })]),
-      }) }).safeParse(ctx.mcpReq.envelope).success) return text("Dispatch requires form support.", true);
+      }) }).safeParse(ctx.mcpReq.envelope).success;
 
       let result;
       try {
         if (responses) {
           const [ticket, extra] = Object.keys(responses);
-          if (extra !== undefined || !z.uuid().safeParse(ticket).success || acceptedContent(responses, ticket)?.approve !== true) {
+          if (!forms || extra !== undefined || !z.uuid().safeParse(ticket).success || acceptedContent(responses, ticket)?.approve !== true) {
             return text("Dispatch was not confirmed.", true);
           }
           result = await requestDispatch(env, principal, { ...handoff, ticket }, "/dispatch");
         } else {
-          result = await requestDispatch(env, principal, handoff, "/prepare-form");
+          result = await requestDispatch(env, principal, handoff, forms ? "/prepare-form" : "/authorized-dispatch");
         }
       } catch (err) {
         return text(err instanceof ProtocolError && err.code === -32602 ? err.message : "Dispatch unavailable.", true);

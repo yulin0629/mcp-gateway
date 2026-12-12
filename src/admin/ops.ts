@@ -99,6 +99,7 @@ export interface AdminContext {
   };
   hub: {
     list(): Promise<SubscriptionView[]>;
+    authorize(id: SubscriptionId, issue: string, event: string): Promise<Result<{ status: "authorized"; expires: number }>>;
     remove(id: SubscriptionId): Promise<Result<{ removed: SubscriptionId }>>;
   };
   /** tools/list on one server, through the tool-list cache unless fresh. */
@@ -347,6 +348,16 @@ export const OPS: readonly AdminOp[] = [
     name: "list_subscriptions", title: "事件訂閱", section: "subscriptions", writes: false, fields: [],
     description: "List the webhook event subscriptions: which connector watches which tool, where results are delivered and the last delivery error.",
     run: async (ctx) => ok(await ctx.hub.list()),
+  }),
+  op({
+    name: "authorize_dispatch", title: "單次核准派工", section: "subscriptions", writes: true,
+    description: "Authorize one exact handoff for a sender without MCP forms. Only on the owner's explicit instruction. Does not send.",
+    fields: [
+      { name: "subscription", kind: "subscription", required: true, label: "收件訂閱", hint: "請確認是指定收件者的 dispatch.requested 訂閱。" },
+      { name: "issue_id", kind: "text", required: true, max: 36, label: "Linear 工單 UUID" },
+      { name: "event_id", kind: "text", required: true, max: 36, label: "事件 UUID", hint: "核准後五分鐘內，已配對的寄件者可用相同三個 ID 派工一次。核准本身不會送出事件。" },
+    ],
+    run: (ctx, { subscription, issue_id, event_id }) => ctx.hub.authorize(subscription, issue_id, event_id),
   }),
   op({
     name: "delete_subscription", title: "刪除訂閱", section: "subscriptions", writes: true,
