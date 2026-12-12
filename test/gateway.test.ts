@@ -112,14 +112,15 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
   const valid = { recipient: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
   const unsupported = await call("tools/call", { name: "request_dispatch", arguments: valid });
   assert.ok(unsupported.error || unsupported.result?.isError);
+  assert.deepEqual(calls, [{ path: "/authorized-dispatch", body: { ...valid, sender: "p1", profile: "personal" } }]);
   for (const id of ["another", "unrelated"]) {
     const restricted = client("personal", env, id);
     const tools = (await restricted("tools/list")).result.tools.map((t: any) => t.name);
     assert.ok(!tools.includes("request_dispatch"));
     const reply = await restricted("tools/call", { name: "request_dispatch", arguments: valid });
     assert.ok(reply.error || reply.result?.isError);
+    assert.equal(calls.length, 1);
   }
-  assert.deepEqual(calls, [{ path: "/authorized-dispatch", body: { ...valid, sender: "p1", profile: "personal" } }]);
 });
 
 test("work and all profiles reach the work backend", async (t) => {

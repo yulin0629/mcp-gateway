@@ -480,7 +480,7 @@ export class EventHub {
     const sub: Subscription = {
       id: input.id, principal: input.principal, profile: input.profile, eventName: event, args: input.args, url: input.url, secret: input.secret,
       hash: existing?.hash ?? input.hash, intervalMs, nextRun: event === EVENT_NAME ? existing?.nextRun ?? Date.now() + intervalMs : expires, expires,
-      ...(event === DISPATCH_EVENT_NAME ? { instance: existing ? existing.instance : crypto.randomUUID() } : {}),
+      ...(event === DISPATCH_EVENT_NAME ? { instance: existing?.instance ?? crypto.randomUUID() } : {}),
       ...(rotation ? { rotation } : {}), lastDeliveryAt: existing?.lastDeliveryAt,
       lastError: event === DISPATCH_EVENT_NAME ? existing?.lastError ?? null : null,
       ...(event === DISPATCH_EVENT_NAME ? { failedSince: existing?.failedSince } : {}),
@@ -498,15 +498,33 @@ export class EventHub {
     if (!dispatchRole(this.env, { id: input.sender, profile: input.profile }).send) return;
     const revision = await pairRevision(this.env, input.profile);
     if (!revision) return;
-    const sub = await this.storage.get<Subscription>(`sub:${input.recipient}`);
-    if (sub?.eventName === DISPATCH_EVENT_NAME && sub.principal === this.env.DISPATCH_RECEIVER_GRANT &&
-        sub.profile === input.profile && sub.expires > Date.now()) return { ...sub, revision };
+    const key = `sub:${input.recipient}`;
+    const sub = await this.storage.get<Subscription>(key);
+    if (sub?.eventName !== DISPATCH_EVENT_NAME || sub.principal !== this.env.DISPATCH_RECEIVER_GRANT ||
+        sub.profile !== input.profile || sub.expires <= Date.now()) return;
+    // Legacy subscriptions keep their public ID. Never infer that an old receipt belongs
+    // to this instance. This migration disappears after all legacy subscriptions expire.
+    if (!sub.instance) {
+      return this.storage.transaction(async store => {
+        const current = await store.get<Subscription>(key);
+        if (!current || current.principal !== sub.principal || current.profile !== sub.profile ||
+            current.eventName !== DISPATCH_EVENT_NAME || current.expires <= Date.now()) return;
+        if (!current.instance) {
+          current.instance = crypto.randomUUID();
+          await store.put(key, current);
+        }
+        return { ...current, revision };
+      });
+    }
+    return { ...sub, revision };
   }
 
   private async cancelApprovals(matches: (card: Approval) => boolean) {
     for (const card of this.sending.values()) if (matches(card)) card.cancelled = true;
-    for (const [key, card] of await this.storage.list<Approval>({ prefix: "form:" })) {
-      if (matches(card)) await this.storage.delete(key);
+    const pending = await this.storage.list<Approval>({ prefix: "form:" });
+    const keys = [...pending].filter(([, card]) => matches(card)).map(([key]) => key);
+    for (let i = 0; i < keys.length; i += 64) {
+      await Promise.all(keys.slice(i, i + 64).map(key => this.storage.delete(key)));
     }
   }
 
@@ -521,12 +539,8 @@ export class EventHub {
     return this.prepare({ recipient, issue_id: issue_id.toLowerCase(), event_id: event_id.toLowerCase(), sender, profile: sub.profile }, "owner", preparation);
   }
 
-  private async prepare(input: DispatchInput, mode: "owner" | "form", preparation: Preparation) {
-    const sub = await this.activeRoute(input);
-    if (!sub || preparation.cancelled) return { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
-    const key = await receiptKey(input);
-    const pending = await this.storage.list<Approval>({ prefix: "form:" });
-    const stored = await this.storage.get<DispatchRecord>(key);
+  private deliveryStatus(input: DispatchInput, sub: Subscription & { revision: string },
+    stored: DispatchRecord | undefined, inFlight: Approval | undefined) {
     if (stored && (stored.instance !== sub.instance || stored.issueId !== input.issue_id || stored.recipient !== input.recipient || stored.expires <= Date.now())) {
       return { error: { code: INVALID_PARAMS, message: "Dispatch ID unavailable" } };
     }
@@ -537,14 +551,24 @@ export class EventHub {
       return { result: { eventId: stored.eventId, delivered: false, attempts: stored.attempts,
         error: stored.error, retryAfter: new Date(stored.retryAt).toISOString() } };
     }
-    const previous = stored?.lastFailure ?? (stored ? { attempts: stored.attempts, error: stored.error } : undefined);
-    const inFlight = this.sending.get(key);
     if (inFlight) {
-      if (inFlight.issue_id !== input.issue_id || inFlight.recipient !== input.recipient) {
+      if (inFlight.cancelled || inFlight.instance !== sub.instance || inFlight.revision !== sub.revision ||
+          inFlight.receiver !== sub.principal || inFlight.profile !== input.profile || inFlight.issue_id !== input.issue_id || inFlight.recipient !== input.recipient) {
         return { error: { code: INVALID_PARAMS, message: "Dispatch ID reserved for another handoff" } };
       }
       return { result: { eventId: input.event_id, status: "sending" } };
     }
+  }
+
+  private async prepare(input: DispatchInput, mode: "owner" | "form", preparation: Preparation) {
+    const sub = await this.activeRoute(input);
+    if (!sub || preparation.cancelled) return { error: { code: INVALID_PARAMS, message: "Dispatch route is unavailable" } };
+    const key = await receiptKey(input);
+    const pending = await this.storage.list<Approval>({ prefix: "form:" });
+    const stored = await this.storage.get<DispatchRecord>(key);
+    const status = this.deliveryStatus(input, sub, stored, this.sending.get(key));
+    if (status) return status;
+    const previous = stored?.lastFailure ?? (stored ? { attempts: stored.attempts, error: stored.error } : undefined);
     for (const [key, card] of pending) {
       if (card.expires <= Date.now() || (card.sender === input.sender && card.receiver === sub.principal && card.revision !== sub.revision)) {
         await this.storage.delete(key);
@@ -594,11 +618,17 @@ export class EventHub {
   private async redeem(input: DispatchInput) {
     const pending = await this.storage.list<Approval>({ prefix: OWNER_PREFIX });
     for (const [key, card] of pending) {
-      if (card.sender === input.sender && card.event_id === input.event_id && card.expires > Date.now()) {
+      if (card.sender === input.sender && card.event_id === input.event_id && card.expires > Date.now() && !this.sending.has(card.receipt)) {
         return this.confirm(input, key, card);
       }
     }
-    return this.replay(input, "This client needs one-time owner authorization for these exact IDs in the Gateway dashboard.");
+    const key = await receiptKey(input);
+    const sub = await this.activeRoute(input);
+    if (sub) {
+      const status = this.deliveryStatus(input, sub, await this.storage.get<DispatchRecord>(key), this.sending.get(key));
+      if (status) return status;
+    }
+    return { error: { code: INVALID_PARAMS, message: "This client needs one-time owner authorization for these exact IDs in the Gateway dashboard." } };
   }
 
   private async confirmForm(input: DispatchInput, ticket: unknown) {
@@ -606,16 +636,12 @@ export class EventHub {
     if (!z.uuid().safeParse(ticket).success) return denied;
     const key = `form:${ticket}`;
     const card = await this.storage.get<Approval>(key);
-    return card ? this.confirm(input, key, card) : this.replay(input, denied.error.message);
-  }
-
-  // A replay can read a successful receipt but can never reopen a failed attempt.
-  private async replay(input: DispatchInput, message: string) {
+    if (card) return this.confirm(input, key, card);
+    // Spent form tickets can only recover a successful acknowledgement.
     const record = await this.storage.get<DispatchRecord>(await receiptKey(input));
     const active = record?.status === "delivered" && await this.activeRoute(input);
-    if (!active || record.instance !== active.instance || record.expires <= Date.now() ||
-        record.issueId !== input.issue_id || record.recipient !== input.recipient) return { error: { code: INVALID_PARAMS, message } };
-    return { result: { eventId: record.eventId, delivered: true, duplicate: true, attempts: record.attempts } };
+    if (!active) return denied;
+    return this.deliveryStatus(input, active, record, undefined) ?? denied;
   }
 
   private async confirm(input: DispatchInput, key: string, card: Approval) {
@@ -811,7 +837,7 @@ export function registerEvents(server: McpServer, env: UpstreamEnv, principal: P
   server.server.registerCapabilities({ extensions: { [EVENTS_EXTENSION]: {} }, events: {} } as Parameters<typeof server.server.registerCapabilities>[0]);
 
   server.server.setRequestHandler("events/list", { params: z.object({ cursor: z.string().optional() }).passthrough().optional() }, async () => (
-    { events: [ ...(watchable ? [eventDefinition()] : []), ...(dispatchable && await pairRevision(env, principal.profile) ? [dispatchEventDefinition()] : []) ] }
+    { events: [ ...(watchable ? [eventDefinition()] : []), ...(dispatchable && await pairRevision(env, principal.profile).catch(() => null) ? [dispatchEventDefinition()] : []) ] }
   ));
 
   const parseSubscription = (name: string, raw: unknown) => {

@@ -355,7 +355,7 @@ export const OPS: readonly AdminOp[] = [
     fields: [
       { name: "subscription", kind: "subscription", required: true, label: "收件訂閱", hint: "請確認是指定收件者的 dispatch.requested 訂閱。" },
       { name: "issue_id", kind: "text", required: true, max: 36, label: "Linear 工單 UUID" },
-      { name: "event_id", kind: "text", required: true, max: 36, label: "事件 UUID", hint: "核准後五分鐘內，已配對的寄件者可用相同三個 ID 派工一次。核准本身不會送出事件。" },
+      { name: "event_id", kind: "text", required: true, max: 36, label: "事件 UUID", hint: "已配對的寄件者可用相同三個 ID 派工一次。核准本身不會送出事件。有效期最長五分鐘，重複核准不會延長。" },
     ],
     run: (ctx, { subscription, issue_id, event_id }) => ctx.hub.authorize(subscription, issue_id, event_id),
   }),
