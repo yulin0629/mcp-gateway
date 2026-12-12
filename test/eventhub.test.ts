@@ -30,7 +30,7 @@ const echo = (body: any) => Response.json(body.type === "verification" ? { chall
 
 // Backends answer with one read-only tool whose text is state.text; everything else is the webhook receiver.
 function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_GRANT: string } = ENV) {
-  const state = { pairActive: true, text: "v1", hooks: [] as { url: string; redirect: string; body: any; headers: Headers; raw: string }[], receiver: echo as (body: any) => Response | Promise<Response> };
+  const state = { revision: "0.0", pairActive: true, text: "v1", hooks: [] as { url: string; redirect: string; body: any; headers: Headers; raw: string }[], receiver: echo as (body: any) => Response | Promise<Response> };
   t.mock.method(globalThis, "fetch", async (input: Request | string, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input, init);
     const raw = await request.text();
@@ -48,7 +48,7 @@ function world(t: any, env: { DISPATCH_SENDER_GRANT: string; DISPATCH_RECEIVER_G
     fetch: async (url: string, init?: RequestInit) => {
       if (!url.endsWith("/internal/dispatch-access")) return new Response(null, { status: 404 });
       const pair = JSON.parse(String(init?.body));
-      return new Response(null, { status: state.pairActive && pair.sender === env.DISPATCH_SENDER_GRANT && pair.receiver === env.DISPATCH_RECEIVER_GRANT &&
+      return new Response(null, { headers: { "Dispatch-Revision": state.revision }, status: state.pairActive && pair.sender === env.DISPATCH_SENDER_GRANT && pair.receiver === env.DISPATCH_RECEIVER_GRANT &&
         pair.profile === "personal" ? 204 : 403 });
     },
   }) };
@@ -229,7 +229,7 @@ test("dispatch delivers immediately to one authorized recipient and deduplicates
 });
 
 test("the MCP event contract lists and subscribes to dispatch.requested without touching a backend", async (t) => {
-  const { state, storage, hub, oauth } = world(t);
+  const { state, storage, hub, oauth, send } = world(t);
   const namespace = { idFromName: () => "events", get: () => ({ fetch: (url: string, init?: RequestInit) => hub.fetch(new Request(url, init)) }) };
   const handler = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace, OAUTH_STATE: oauth }, { id: "p1", profile: "personal" }), { legacy: "stateless" });
   let id = 0;
@@ -244,6 +244,10 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   };
   const listed = await call("events/list", {});
   assert.deepEqual(listed.result.events.map((event: any) => event.name), ["tool_result.changed", DISPATCH_EVENT_NAME]);
+  state.revision = "";
+  const degraded = await call("events/list", {});
+  assert.deepEqual(degraded.result.events.map((event: any) => event.name), ["tool_result.changed"]);
+  state.revision = "0.0";
   const subscribed = await call("events/subscribe", {
     name: DISPATCH_EVENT_NAME,
     arguments: {},
@@ -255,12 +259,12 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   const sender = createMcpHandler(() => createServer({ ...ENV, EVENT_HUB: namespace }, { id: "sender", profile: "personal" }), { legacy: "stateless" });
   const issue = crypto.randomUUID();
   const event = crypto.randomUUID();
-  const dispatch = async (inputResponses?: Record<string, unknown>, issue_id = issue, event_id = event, elicitation: object = { form: {} }) => {
+  const dispatch = async (inputResponses?: Record<string, unknown>, issue_id = issue, event_id = event, elicitation: object | null = { form: {} }) => {
     const response = await sender.fetch(new Request("https://gateway.test/mcp", {
       method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
         "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "request_dispatch" },
       body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name: "request_dispatch", inputResponses,
-        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": { elicitation } },
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": elicitation ? { elicitation } : {} },
         arguments: { recipient: subscribed.result.id, issue_id, event_id } } }),
     }));
     const raw = await response.text();
@@ -293,6 +297,20 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   const legacyReply = await dispatch({ [legacyKey]: approval[key] }, issue, legacyId, {});
   assert.equal(legacyReply.structuredContent.delivered, true);
 
+  const chatId = crypto.randomUUID();
+  const chat = (id = issue) => dispatch(undefined, id, chatId, null);
+  assert.equal((await chat()).isError, true);
+  const fields = { recipient: subscribed.result.id, issue_id: issue.toUpperCase(), event_id: chatId.toUpperCase() };
+  assert.equal((await send("/authorize-dispatch", fields)).result.status, "authorized");
+  assert.equal((await chat(crypto.randomUUID())).isError, true);
+  assert.equal((await dispatch(undefined, issue, chatId)).isError, true, "native forms cannot obtain a preauthorized ticket");
+  assert.equal(state.hooks.filter(h => h.body.eventId === chatId).length, 0);
+  const race = await Promise.all([chat(), chat()]);
+  assert.ok(race.some(r => r.structuredContent?.delivered));
+  assert.ok(race.every(r => r.structuredContent?.delivered || r.structuredContent?.status === "sending"));
+  assert.equal((await chat()).structuredContent.duplicate, true);
+  assert.equal(state.hooks.filter(h => h.body.eventId === chatId).length, 1);
+
   const retryId = crypto.randomUUID();
   const retry = async (answer?: Record<string, unknown>) => dispatch(answer, issue, retryId);
   const retryKey = Object.keys((await retry()).inputRequests)[0];
@@ -305,6 +323,263 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   const fresh = Object.keys((await retry()).inputRequests)[0];
   assert.notEqual(fresh, retryKey);
   assert.equal(JSON.parse((await retry({ [fresh]: approved[retryKey] })).content[0].text).delivered, true);
+});
+
+test("one-shot dispatch checks the pair, target, expiry, subscription replacement and failed delivery", async (t) => {
+  const { input, send, state } = world(t);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const recipient = "sub_111111111111111111111111";
+  const other = "sub_222222222222222222222222";
+  const subscribe = (id: string) => send("/subscribe", input(id, { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  assert.equal((await subscribe(recipient)).result.id, recipient);
+  assert.equal((await subscribe(other)).result.id, other);
+  const fields = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  const approve = async () => {
+    fields.event_id = crypto.randomUUID();
+    const { result } = await send("/authorize-dispatch", fields);
+    assert.equal(result.status, "authorized");
+    return result.expires;
+  };
+  const redeem = (over = {}) => send("/authorized-dispatch", { ...fields, sender: "sender", profile: "personal", ...over });
+  const deliveries = () => state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME);
+  await approve();
+  for (const over of [{ recipient: other }, { sender: "p1" }, { event_id: crypto.randomUUID() }, { profile: "work" }]) {
+    assert.ok((await redeem(over)).error);
+  }
+  assert.equal((await redeem()).result.delivered, true);
+  assert.equal(deliveries().length, 1);
+  state.hooks.length = 0;
+  now = await approve();
+  assert.ok((await redeem()).error);
+  await approve();
+  state.pairActive = false;
+  assert.ok((await redeem()).error);
+  state.pairActive = true;
+  await approve();
+  await send("/unsubscribe", { id: recipient });
+  assert.equal((await subscribe(recipient)).result.id, recipient);
+  assert.ok((await redeem()).error);
+  await approve();
+  await send("/unsubscribe-grant", { principal: "sender" });
+  assert.ok((await redeem()).error);
+  assert.equal(deliveries().length, 0);
+  await approve();
+  assert.equal((await subscribe(recipient)).result.id, recipient);
+  state.receiver = () => new Response(null, { status: 400 });
+  assert.equal((await redeem()).result.error, "http_4xx");
+  assert.ok((await redeem()).error, "failure requires new approval");
+  assert.equal(deliveries().length, 1);
+});
+
+test("recreating a subscription cannot revive an in-flight retry", async (t) => {
+  const { input, send, state } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  const sub = input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} });
+  assert.equal((await send("/subscribe", sub)).result.id, recipient);
+  const fields = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  await send("/authorize-dispatch", fields);
+  let replacement;
+  state.receiver = async () => {
+    await send("/unsubscribe", { id: recipient });
+    state.receiver = echo;
+    replacement = await send("/subscribe", sub);
+    return new Response(null, { status: 503 });
+  };
+  const sent = await send("/authorized-dispatch", { ...fields, sender: "sender", profile: "personal" });
+  assert.equal(replacement?.result.id, recipient);
+  assert.equal(sent.result.attempts, 1);
+  assert.equal(sent.result.error, "inactive");
+  assert.equal(state.hooks.filter(h => h.body.eventId === fields.event_id).length, 1);
+});
+
+test("dispatch approvals and receipts cannot move to a replacement subscription", async (t) => {
+  const { input, send, state, oauth } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  const sub = input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} });
+  const replace = async () => {
+    assert.equal((await send("/unsubscribe", { id: recipient })).removed, true);
+    assert.equal((await send("/subscribe", sub)).result.id, recipient);
+  };
+  await send("/subscribe", sub);
+  const fields = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  const job = { ...fields, sender: "sender", profile: "personal" };
+  await send("/authorize-dispatch", fields);
+  assert.equal((await send("/authorized-dispatch", job)).result.delivered, true);
+  await replace();
+  assert.ok((await send("/authorized-dispatch", job)).error);
+  assert.ok((await send("/prepare-form", job)).error);
+  const fetch = oauth.get().fetch;
+  const race = t.mock.method(oauth, "get", () => ({ fetch: async (url: string, init: RequestInit) => {
+    race.mock.restore();
+    await replace();
+    return fetch(url, init);
+  } }));
+  const pending = await send("/authorize-dispatch", { ...fields, event_id: crypto.randomUUID() });
+  assert.ok(pending.error);
+  assert.equal(state.hooks.filter(h => h.body.eventId).length, 1);
+});
+
+test("cancel a sender approval still waiting for the OAuth response", async (t) => {
+  const { input, send, oauth, storage } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  await send("/subscribe", input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  const fetch = oauth.get().fetch;
+  t.mock.method(oauth, "get", () => ({ fetch: async (url: string, init: RequestInit) => {
+    const before = await fetch(url, init);
+    await send("/unsubscribe-grant", { principal: "sender" });
+    return before;
+  } }));
+  const pending = await send("/authorize-dispatch", { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
+  assert.ok(pending.error);
+  assert.equal((await storage.list({ prefix: "form:" })).size, 0);
+});
+
+test("a delayed signing key challenge cannot undo removal", async (t) => {
+  const { input, send, state, storage } = world(t);
+  const sub = input("target", { eventName: DISPATCH_EVENT_NAME, args: {} });
+  await send("/subscribe", sub);
+  state.receiver = async body => {
+    await send("/unsubscribe", { id: sub.id });
+    return echo(body);
+  };
+  const renewed = await send("/subscribe", { ...sub, secret: "whsec_" + btoa("x".repeat(32)) });
+  assert.ok(renewed.error);
+  assert.equal(storage.subs().length, 0);
+});
+
+for (const change of ["cancel", "revoke", "restore", "unavailable"]) test(`${change} during signing stops the reserved POST`, async (t) => {
+  const { input, send, state } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  await send("/subscribe", input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  const fields = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  assert.ok((await send("/authorize-dispatch", fields)).result);
+  const sign = crypto.subtle.sign.bind(crypto.subtle);
+  t.mock.method(crypto.subtle, "sign", async (...args) => {
+    if (change === "cancel") await send("/unsubscribe-grant", { principal: "sender" });
+    if (change === "revoke") state.pairActive = false;
+    if (change === "restore") state.revision = "1.0";
+    if (change === "unavailable") state.revision = "";
+    return sign(...args);
+  });
+  const outcome = await send("/authorized-dispatch", { ...fields, sender: "sender", profile: "personal" });
+  assert.equal(outcome.result.error, "inactive");
+  assert.equal(outcome.result.attempts, 0);
+  assert.equal(state.hooks.filter(h => h.body.eventId).length, 0);
+});
+
+test("revocation while verifying a new callback rejects the subscription", async (t) => {
+  const { input, state, send, storage } = world(t);
+  state.receiver = async body => {
+    state.revision = "0.1";
+    return echo(body);
+  };
+  const created = await send("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  assert.ok(created.error);
+  assert.deepEqual(storage.subs(), []);
+});
+
+test("unsubscribing an unrelated watch cannot interrupt a dispatch approval", async (t) => {
+  const { input, send, oauth } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  await send("/subscribe", input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  assert.equal((await send("/subscribe", input("other", { principal: "elsewhere" }))).result.id, "other");
+  const fetch = oauth.get().fetch;
+  t.mock.method(oauth, "get", () => ({ fetch: async (url: string, init: RequestInit) => {
+    const before = await fetch(url, init);
+    assert.equal((await send("/unsubscribe", { id: "other" })).removed, true);
+    return before;
+  } }));
+  const approval = await send("/authorize-dispatch", { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
+  assert.equal(approval.result.status, "authorized");
+});
+
+test("upgrade preserves a live route but rejects legacy receipts with unknown provenance", async (t) => {
+  const { input, state, send, storage } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  const sub = input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} });
+  await send("/subscribe", sub);
+  delete storage.map.get("sub:" + recipient).instance;
+  const job = { sender: "sender", profile: "personal", recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  const key = "dispatch:" + createHash("sha256").update(JSON.stringify([job.sender, job.event_id])).digest("base64url");
+  const receipt = { eventId: job.event_id, issueId: job.issue_id, recipient, expires: Date.now() + 60_000,
+    timestamp: new Date().toISOString(), attempts: 1 };
+  await storage.put(key, { ...receipt, status: "delivered" });
+  assert.ok((await send("/authorized-dispatch", job)).error);
+  await storage.put(key, { ...receipt, status: "failed" });
+  assert.ok((await send("/prepare-form", job)).error);
+  const fields = { recipient, issue_id: job.issue_id, event_id: crypto.randomUUID() };
+  assert.equal((await send("/authorize-dispatch", fields)).result.status, "authorized");
+  assert.ok(storage.map.get("sub:" + recipient).instance);
+  assert.equal((await send("/subscribe", sub)).result.id, recipient);
+  state.receiver = () => new Response(null, { status: 503 });
+  const retry = { ...job, ...fields };
+  const outcome = await send("/authorized-dispatch", retry);
+  assert.equal(outcome.result.attempts, 3);
+  assert.equal(outcome.result.error, "http_5xx");
+  assert.ok((await send("/authorized-dispatch", retry)).error);
+  assert.deepEqual(state.hooks.filter(h => h.body.eventId).map(h => h.body.eventId), Array(3).fill(fields.event_id));
+});
+
+test("chat can recover in-flight status and Retry-After without another approval or POST", async (t) => {
+  const { state, send, input } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  await send("/subscribe", input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} }));
+  const fields = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  assert.equal((await send("/authorize-dispatch", fields)).result.status, "authorized");
+  const job = { ...fields, sender: "sender", profile: "personal" };
+  let during;
+  state.receiver = async () => {
+    during = await send("/authorized-dispatch", job);
+    return new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+  };
+  const first = await send("/authorized-dispatch", job);
+  const after = await send("/authorized-dispatch", job);
+  assert.ok(first.result.retryAfter);
+  assert.equal(after.result?.retryAfter, first.result.retryAfter);
+  t.mock.method(Date, "now", () => Date.parse(first.result.retryAfter) + 1);
+  assert.ok((await send("/authorized-dispatch", job)).error);
+  assert.equal(during?.result.status, "sending");
+  assert.ok((await send("/authorized-dispatch", { ...job, issue_id: crypto.randomUUID() })).error);
+  assert.equal(state.hooks.filter(h => h.body.eventId).length, 1);
+});
+
+test("expiry and recreation during owner approval cannot change the selected subscription", async (t) => {
+  const { input, oauth, send, storage } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  const sub = input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} });
+  assert.equal((await send("/subscribe", sub)).result.id, recipient);
+  const before = storage.map.get("sub:" + recipient);
+  const fetch = oauth.get().fetch;
+  const race = t.mock.method(oauth, "get", () => ({ fetch: async (url: string, init: RequestInit) => {
+    race.mock.restore();
+    t.mock.method(Date, "now", () => before.expires);
+    assert.equal((await send("/subscribe", sub)).result.id, recipient);
+    return fetch(url, init);
+  } }));
+  const result = await send("/authorize-dispatch", { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() });
+  assert.notEqual(before.instance, storage.map.get("sub:" + recipient).instance);
+  assert.ok(result.error);
+  assert.equal((await storage.list({ prefix: "form:" })).size, 0);
+});
+
+test("a first approval during a legacy key rotation preserves the same subscription", async (t) => {
+  const { state, input, send, storage } = world(t);
+  const recipient = "sub_111111111111111111111111";
+  const sub = input(recipient, { eventName: DISPATCH_EVENT_NAME, args: {} });
+  assert.equal((await send("/subscribe", sub)).result.id, recipient);
+  delete storage.map.get("sub:" + recipient).instance;
+  const fields = { recipient, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  let approved;
+  state.receiver = async body => {
+    approved = await send("/authorize-dispatch", fields);
+    return echo(body);
+  };
+  const renewal = await send("/subscribe", { ...sub, secret: "whsec_" + btoa("x".repeat(32)) });
+  assert.equal(approved?.result.status, "authorized");
+  assert.equal(renewal.result?.id, recipient);
+  state.receiver = echo;
+  assert.equal((await send("/authorized-dispatch", { ...fields, sender: "sender", profile: "personal" })).result.delivered, true);
 });
 
 test("a deployment retaining the retired binding allows renewal but never offers a form", async (t) => {
@@ -429,7 +704,7 @@ test("single-use forms preserve delivery and retry guarantees", { timeout: 15_00
   const interrupted = { ...args, event_id: crypto.randomUUID() };
   const recordId = "dispatch:" + createHash("sha256").update(JSON.stringify(["sender", interrupted.event_id])).digest("base64url");
   const expires = Date.now() + 65_000;
-  await storage.put(recordId, { eventId: interrupted.event_id, issueId: args.issue_id, recipient, expires,
+  await storage.put(recordId, { instance: storage.map.get("sub:" + recipient).instance, eventId: interrupted.event_id, issueId: args.issue_id, recipient, expires,
     timestamp: new Date().toISOString(), status: "pending", attempts: 3, error: "unconfirmed" });
   const recovery = await prepare(interrupted);
   assert.equal(recovery.expires, expires);
@@ -544,7 +819,7 @@ test("a retry cannot start after the receipt expires", async (t) => {
   const key = "dispatch:" + createHash("sha256").update(JSON.stringify([job.sender, job.event_id])).digest("base64url");
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
-  await storage.put(key, { eventId: job.event_id, issueId: job.issue_id, recipient: job.recipient, expires: now + 100,
+  await storage.put(key, { eventId: job.event_id, issueId: job.issue_id, recipient: job.recipient, instance: storage.map.get("sub:target").instance, expires: now + 100,
     timestamp: new Date().toISOString(), status: "failed", attempts: 1, error: "http_5xx" });
   state.receiver = () => { now += 200; return new Response(null, { status: 503 }); };
   await post("/dispatch", job);
@@ -556,7 +831,7 @@ test("trusted forms can recover an interrupted final attempt under the same even
   await post("/subscribe", input("target", { eventName: DISPATCH_EVENT_NAME, args: {} }));
   const job = { sender: "sender", profile: "personal", recipient: "target", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
   const key = "dispatch:" + createHash("sha256").update(JSON.stringify([job.sender, job.event_id])).digest("base64url");
-  const receipt = { eventId: job.event_id, issueId: job.issue_id, recipient: job.recipient, expires: Date.now() + 60_000,
+  const receipt = { eventId: job.event_id, issueId: job.issue_id, recipient: job.recipient, instance: storage.map.get("sub:target").instance, expires: Date.now() + 60_000,
     timestamp: new Date().toISOString(), attempts: 3 };
   await storage.put(key, { ...receipt, status: "delivered" });
   assert.equal((await post("/dispatch", job)).result.duplicate, true);

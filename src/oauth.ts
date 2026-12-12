@@ -46,6 +46,8 @@ interface Flow extends Expiring {
 interface Code extends Flow { generation: string; profile: string }
 // tag: the chat product, from the callback this grant was issued through (a client may register several).
 interface Family extends Expiring {
+  // Owner reversals can restore a grant, never an approval from before revocation.
+  dispatchRevision?: number;
   client: string; generation: string; revoked: boolean; resource: string; scope: string; profile: string; tag?: string;
   /** Who revoked it. Only an owner's revoke can be restored; absent on grants revoked before this field existed. */
   revokedBy?: "owner" | "replay" | "client";
@@ -267,7 +269,9 @@ export class OAuthState {
       const families = await Promise.all([sender, receiver].map(id => this.storage.get<Family>(`family:${id}`)));
       const allowed = families.every(family => live(family) && !family.revoked && family.resource === RESOURCE &&
         family.profile === profile && family.scope === SCOPE && family.generation === generation);
-      return new Response(null, { status: allowed ? 204 : 403 });
+      if (!allowed) return new Response(null, { status: 403 });
+      const revision = families.map(family => family?.dispatchRevision ?? 0).join(".");
+      return new Response(null, { status: 204, headers: { "Dispatch-Revision": revision } });
     }
     if (path === "/internal/backends" && request.method === "GET") {
       return json([...(await this.storage.list<Backend>({ prefix: "backend:" })).values()]);
@@ -514,6 +518,15 @@ export class OAuthState {
           if (!Array.isArray(subscriptions)) throw new Error("EventHub: unreadable answer");
           return subscriptions as SubscriptionView[];
         },
+        authorize: async (recipient, issue_id, event_id) => {
+          const { result, invalid } = await this.hub("/authorize-dispatch", { recipient, issue_id, event_id });
+          if (invalid) return fail("invalid", "Check the subscription, issue UUID and event UUID.");
+          if (!result || typeof result !== "object" || !("status" in result) || result.status !== "authorized" ||
+              !("expires" in result) || typeof result.expires !== "number") {
+            return fail("conflict", "Cannot authorize this handoff. Check the active pair, subscription and existing event status.");
+          }
+          return ok({ status: "authorized" as const, expires: result.expires });
+        },
         remove: async (id: SubscriptionId) => (await this.hub("/unsubscribe", { id })).removed === true ? ok({ removed: id }) : fail("not_found", "subscription: no such subscription"),
       },
       probe: (id, options) => this.probe(id, options),
@@ -555,8 +568,9 @@ export class OAuthState {
         const label = change.label.trim();
         if (label) next.label = label; else delete next.label;
       }
-      await store.put(`family:${id}`, next);
       profileChanged = next.profile !== family.profile;
+      if (profileChanged) next.dispatchRevision = (family.dispatchRevision ?? 0) + 1;
+      await store.put(`family:${id}`, next);
       return ok(this.grantView(id, next, client));
     });
     return result.ok && profileChanged ? ok({ ...result.value, ...await this.dropSubscriptions(id) }) : result;
@@ -566,7 +580,7 @@ export class OAuthState {
     const result = await this.storage.transaction(async (store): Promise<Result<{ revoked: GrantId }>> => {
       const family = await store.get<Family>(`family:${id}`);
       if (!live(family)) return fail("not_found", "grant: no such connector");
-      if (!family.revoked) await store.put(`family:${id}`, { ...family, revoked: true, revokedBy: "owner" });
+      if (!family.revoked) await store.put(`family:${id}`, { ...family, revoked: true, revokedBy: "owner", dispatchRevision: (family.dispatchRevision ?? 0) + 1 });
       return ok({ revoked: id });
     });
     // Also on a grant that is already revoked, so a second revoke retries a removal that failed.

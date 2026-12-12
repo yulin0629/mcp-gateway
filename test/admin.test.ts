@@ -74,11 +74,15 @@ type Json = Record<string, any>;
 function setup(extra: Record<string, unknown> = {}) {
   const storage = new MemoryStorage();
   const hubStorage = new MemoryStorage();
-  const hub = new EventHub({ storage: hubStorage }, {});
+  const hubEnv = {};
+  const hub = new EventHub({ storage: hubStorage }, hubEnv);
   const EVENT_HUB = { idFromName: () => "events", get: () => ({ fetch: (url: string, init?: RequestInit) => hub.fetch(new Request(url, init)) }) };
   const env = { OAUTH_GENERATION: "test-generation", ACCESS_TEAM_DOMAIN: team, ACCESS_AUD: aud, EVENT_HUB, ...extra };
   const state = new OAuthState({ storage }, env as any);
   const send = (path: string, init?: RequestInit) => state.fetch(new Request(`${ISSUER}${path}`, init));
+  Object.assign(hubEnv, env, { OAUTH_STATE: { idFromName: () => "oauth", get: () => ({
+    fetch: (url: string, init?: RequestInit) => send(new URL(url).pathname, init),
+  }) } });
   // The script form: JSON, no Origin. GET for a read without a body.
   const api = (op: string, body?: unknown, headers: Record<string, string> = OWNER) => send(`/admin/api/${op}`, body === undefined ? { headers }
     : { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
@@ -119,12 +123,63 @@ function setup(extra: Record<string, unknown> = {}) {
     return { client, grant, ...tokens };
   };
   const verify = (token: string) => send("/internal/verify", { method: "POST", body: token });
-  return { storage, hubStorage, send, api, value, form, page, post, register, begin, exchange, connect, verify };
+  return { storage, hubStorage, env, hubEnv, send, api, value, form, page, post, register, begin, exchange, connect, verify };
 }
 const xmsg = { id: "xmsg", url: "https://xmsg.example.test/mcp", token: BACKEND_TOKEN, title: "xmsg", summary: "Messages between machines", profiles: ["machines"] };
 const subscription = (id: string, grant: string, over: Json = {}) => ({
   id, principal: grant, profile: "personal", url: "https://receiver.example.com/hook?key=in-the-query", secret: WEBHOOK_SECRET, hash: "h", intervalMs: 300_000,
   nextRun: Date.now() + 300_000, expires: Date.now() + 3_600_000, args: { server: "fxtwitter", tool: "get_post", arguments: { url: "u" }, interval_minutes: 5 }, ...over,
+});
+
+test("only an Access owner can preauthorize an exact dispatch, without sending it", async (t) => {
+  const f = setup();
+  const { grant, access_token } = await f.connect();
+  const { grant: receiver } = await f.connect("Receiver");
+  for (const target of [f.env, f.hubEnv]) Object.assign(target, { DISPATCH_SENDER_GRANT: grant, DISPATCH_RECEIVER_GRANT: receiver });
+  const fields = { subscription: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  await f.hubStorage.put("sub:" + fields.subscription, subscription(fields.subscription, receiver, { eventName: "dispatch.requested", args: {} }));
+  for (const headers of [SERVICE, { Authorization: "Bearer " + access_token }, { ...OWNER, Origin: "https://evil.example" }]) {
+    assert.equal((await f.api("authorize_dispatch", fields, headers)).status, 403);
+  }
+  assert.equal((await f.api("authorize_dispatch", { ...fields, sender: grant })).status, 400);
+  assert.equal((await f.api("authorize_dispatch", { ...fields, issue_id: "not-an-issue" })).status, 400);
+  assert.equal(f.hubStorage.records.size, 1);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const approved = await f.value("authorize_dispatch", fields);
+  assert.deepEqual(approved, { status: "authorized", expires: approved.expires });
+  assert.ok(approved.expires > Date.now() && approved.expires <= Date.now() + 300_000);
+  now += 60000;
+  assert.deepEqual(await f.value("authorize_dispatch", fields), approved);
+  assert.equal((await f.hubStorage.list({ prefix: "dispatch:" })).size, 0);
+  assert.equal((await f.hubStorage.list({ prefix: "form:" })).size, 1);
+  await f.value("revoke_connector", { grant });
+  assert.equal((await f.hubStorage.list({ prefix: "form:" })).size, 0);
+  assert.ok(await f.hubStorage.get("sub:" + fields.subscription));
+  assert.equal((await f.api("authorize_dispatch", fields)).status, 409);
+});
+
+for (const role of ["sender", "receiver"]) test(`restoring a ${role} after failed cleanup never restores an earlier owner approval`, async () => {
+  const f = setup();
+  const { grant } = await f.connect();
+  const { grant: receiver } = await f.connect("Receiver");
+  for (const target of [f.env, f.hubEnv]) Object.assign(target, { DISPATCH_SENDER_GRANT: grant, DISPATCH_RECEIVER_GRANT: receiver });
+  const fields = { subscription: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  await f.hubStorage.put("sub:" + fields.subscription, subscription(fields.subscription, receiver, { eventName: "dispatch.requested", args: {} }));
+  await f.value("authorize_dispatch", fields);
+  const hub = f.env.EVENT_HUB;
+  const revoked = role === "sender" ? grant : receiver;
+  f.env.EVENT_HUB = { ...hub, get() { throw new Error("unavailable"); } };
+  assert.deepEqual(await f.value("revoke_connector", { grant: revoked }), { revoked });
+  assert.equal((await f.hubStorage.list({ prefix: "form:" })).size, 1);
+  f.env.EVENT_HUB = hub;
+  await f.value("restore_connector", { grant: revoked });
+  const response = await hub.get().fetch("https://event-hub/authorized-dispatch", { method: "POST", body: JSON.stringify({
+    sender: grant, profile: "personal", recipient: fields.subscription, issue_id: fields.issue_id, event_id: fields.event_id,
+  }) });
+  assert.equal((await response.json()).error.message, "Dispatch route is unavailable");
+  assert.equal((await f.hubStorage.get<Json>("sub:" + fields.subscription))?.lastError, undefined);
+  assert.equal((await f.value("authorize_dispatch", fields)).status, "authorized");
 });
 
 test("the gate: only the owner's Access login, from the dashboard's own origin, reaches any /admin path", async () => {

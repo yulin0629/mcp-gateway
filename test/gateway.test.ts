@@ -96,7 +96,7 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
       idFromName: () => "events",
       get: () => ({ fetch: async (url: string, init?: RequestInit) => {
         calls.push({ path: new URL(url).pathname, body: JSON.parse(String(init?.body)) });
-        return Response.json({ result: { eventId: "15378e50-e189-4648-ad3a-fcf44f1de01e", delivered: true, duplicate: false, attempts: 1 } });
+        return Response.json({ error: { code: -32602, message: "Owner authorization required" } });
       } }),
     },
   };
@@ -112,15 +112,15 @@ test("request_dispatch is a destructive, explicitly authorized gateway tool", as
   const valid = { recipient: "sub_111111111111111111111111", issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
   const unsupported = await call("tools/call", { name: "request_dispatch", arguments: valid });
   assert.ok(unsupported.error || unsupported.result?.isError);
+  assert.deepEqual(calls, [{ path: "/authorized-dispatch", body: { ...valid, sender: "p1", profile: "personal" } }]);
   for (const id of ["another", "unrelated"]) {
     const restricted = client("personal", env, id);
     const tools = (await restricted("tools/list")).result.tools.map((t: any) => t.name);
     assert.ok(!tools.includes("request_dispatch"));
     const reply = await restricted("tools/call", { name: "request_dispatch", arguments: valid });
     assert.ok(reply.error || reply.result?.isError);
+    assert.equal(calls.length, 1);
   }
-  assert.equal(calls.length, 0);
-
 });
 
 test("work and all profiles reach the work backend", async (t) => {
