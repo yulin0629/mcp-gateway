@@ -307,6 +307,17 @@ test("the MCP event contract lists and subscribes to dispatch.requested without 
   assert.equal(JSON.parse((await retry({ [fresh]: approved[retryKey] })).content[0].text).delivered, true);
 });
 
+test("a deployment retaining the retired binding allows renewal but never offers a form", async (t) => {
+  const old = { ...ENV, DISPATCH_PASSKEY: "pending" };
+  const { post, input, state } = world(t, old);
+  const sub = input("target", { eventName: DISPATCH_EVENT_NAME, args: {} });
+  assert.ok((await post("/subscribe", sub)).result);
+  assert.equal((await post("/subscribe", sub)).result.deliveryStatus.active, true);
+  const job = { sender: "sender", profile: "personal", recipient: sub.id, issue_id: crypto.randomUUID(), event_id: crypto.randomUUID() };
+  assert.ok((await post("/prepare-form", job)).error);
+  assert.equal(state.hooks.filter(h => h.body.name === DISPATCH_EVENT_NAME).length, 0);
+});
+
 test("renewal works, but a retired web ticket cannot authorize a native form", async (t) => {
   const { post, send, input, hub, state, storage } = world(t);
   const sub = input("target", { eventName: DISPATCH_EVENT_NAME, args: {} });

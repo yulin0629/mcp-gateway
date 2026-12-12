@@ -55,7 +55,9 @@ export function dispatchRole(env: UpstreamEnv, principal: Principal): { send: bo
   if (!env.EVENT_HUB || !env.DISPATCH_SENDER_GRANT || !env.DISPATCH_RECEIVER_GRANT || principal.profile === "machines") {
     return { send: false, receive: false };
   }
-  return { send: principal.id === env.DISPATCH_SENDER_GRANT, receive: principal.id === env.DISPATCH_RECEIVER_GRANT };
+  // Never silently switch an existing deployment to client-enforced consent during an upgrade.
+  const send = env.DISPATCH_PASSKEY === undefined && principal.id === env.DISPATCH_SENDER_GRANT;
+  return { send, receive: principal.id === env.DISPATCH_RECEIVER_GRANT };
 }
 type EventArgs = WatchArgs | DispatchArgs;
 type EventName = typeof EVENT_NAME | typeof DISPATCH_EVENT_NAME;
@@ -547,7 +549,7 @@ export class EventHub {
     if (expires <= Date.now() || this.sending.has(receipt)) return denied;
     this.sending.set(receipt, card);
     try {
-      // Consume the challenge and reserve the event together, even if OAuth or the isolate
+      // Consume the ticket and reserve the event together, even if OAuth or the isolate
       // fails before dispatch starts. A retry must keep the original handoff and get a fresh confirmation.
       const claimed = await this.storage.transaction(async store => {
         if (expires <= Date.now() || !await store.delete(key)) return false;

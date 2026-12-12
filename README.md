@@ -29,6 +29,9 @@ Dispatch requires a trusted MCP client that presents a confirmation form to the 
 The gateway relies on that client to enforce the click. A client without form support cannot
 dispatch. Do not pair an untrusted client or let a receiving agent approve its own handoffs.
 
+On upgrade, the retired `DISPATCH_PASSKEY` binding blocks sending while subscriptions can still
+renew. Remove it only after verifying that the paired sender is a trusted form client.
+
 Dispatch is disabled by default. After owner approval, set the Worker variables `DISPATCH_SENDER_GRANT`
 and `DISPATCH_RECEIVER_GRANT` to connector IDs from the admin dashboard: active grants on `/mcp` with the
 same profile. With two grants, the receiver can subscribe and only the sender can publish. When the chat and
