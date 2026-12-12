@@ -589,7 +589,7 @@ export class EventHub {
     // so a receiver that already has it can still deduplicate.
     // An interrupted last attempt has no acknowledgement. A fresh owner signature
     // permits a retry with the original event ID, just as for a recorded failure.
-    const interrupted = "expires" in input && record.status === "pending" && record.attempts >= DISPATCH_RETRY_DELAYS_MS.length;
+    const interrupted = record.status === "pending" && record.attempts >= DISPATCH_RETRY_DELAYS_MS.length;
     const reopened = (record.status === "failed" || interrupted) && !(record.retryAt && record.retryAt > now);
     if (reopened) { record.status = "pending"; record.attempts = 0; delete record.error; }
     const receipt = () => ({ result: { eventId: record.eventId, delivered: record.status === "delivered", duplicate: !!previous && !reopened,

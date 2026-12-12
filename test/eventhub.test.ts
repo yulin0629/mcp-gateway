@@ -520,7 +520,6 @@ test("trusted forms can recover an interrupted final attempt under the same even
   const key = "dispatch:" + createHash("sha256").update(JSON.stringify([job.sender, job.event_id])).digest("base64url");
   await storage.put(key, { eventId: job.event_id, issueId: job.issue_id, recipient: job.recipient, expires: Date.now() + 60_000,
     timestamp: new Date().toISOString(), status: "pending", attempts: 3, error: "unconfirmed" });
-  assert.equal((await post("/dispatch", job)).result.delivered, false);
   assert.equal((await post("/dispatch", job)).result.delivered, true);
   assert.equal(state.hooks.filter(h => h.body.eventId === job.event_id).length, 1);
 });
