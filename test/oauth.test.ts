@@ -138,6 +138,24 @@ test("a refused registration logs metadata strings only", async (t) => {
   for (const line of lines) assert.ok(!/secret/.test(line), line);
 });
 
+test("Muse registration accepts only the exact hosted callback", async () => {
+  const f = setup();
+  const callback = "https://agent.meta.ai/api/hatch/oauth/callback";
+  const register = (redirect_uris: string[]) => f.register({ client_name: "Muse", redirect_uris,
+    token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] });
+  const { response, body } = await register([callback]);
+  assert.equal(response.status, 201);
+  assert.deepEqual(body.redirect_uris, [callback]);
+  for (const url of [callback.replace("https:", "http:"), callback.replace("agent.meta.ai", "other.meta.ai"),
+    callback.replace("agent.meta.ai", "muse.ai"), callback.replace("agent.meta.ai", "agent.meta.ai.evil.test"),
+    callback.replace("agent.meta.ai", "agent.meta.ai:443"), `${callback}/`, `${callback}?next=other`, `${callback}#fragment`]) {
+    const rejected = await register([url]);
+    assert.equal(rejected.response.status, 400, url);
+    assert.equal(rejected.body.error, "invalid_client_metadata", url);
+  }
+  assert.equal((await register([callback, "https://other.meta.ai/callback"])).response.status, 400);
+});
+
 test("registration validates callbacks, public client authentication and grants", async () => {
   const f = setup();
   for (const url of ["https://evil.test/callback", `${redirect}?next=evil`, `${redirect}#fragment`, "http://chatgpt.com/connector_platform_oauth_redirect", "https://chatgpt.com.evil.test/connector_platform_oauth_redirect",

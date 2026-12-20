@@ -205,7 +205,8 @@ read operations. `src/admin/webmcp.ts` is the only file that holds WebMCP names.
 Every client authenticates with an OAuth access token; there is no static token.
 
 - OAuth: DCR + PKCE S256, state in the `OAuthState` Durable Object. Accepted callbacks: ChatGPT,
-  Claude (`claude.ai` and `claude.com`), Grok, Gemini (six user-bound `oauth-redirect*.googleusercontent.com`
+  Claude (`claude.ai` and `claude.com`), Grok, Muse (`https://agent.meta.ai/api/hatch/oauth/callback`),
+  Gemini (six user-bound `oauth-redirect*.googleusercontent.com`
   callbacks in one registration, so a registration may carry up to 8). Refused registrations are logged
   (`wrangler tail`) to find a new client's callback. Client ID Metadata Documents are not advertised, because
   ChatGPT switches to them as soon as a server does and its fetch of the metadata has failed before.
