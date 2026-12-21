@@ -252,10 +252,26 @@ Local development uses `npm run dev`. Wrangler runs locally and presents the ori
 origin to both the Worker and OAuth storage. Keep test requests on the local listener. Discovery
 advertises the real issuer, so do not follow those URLs with local test data.
 
-To retire the custom endpoint, disconnect its route first. On the original dashboard, identify its
-grants by the full `https://mcp.yician0629.com/mcp` resource, revoke them individually and check
-their webhook subscriptions. Complete this before reverting the code. The previous version does
-not distinguish the hosts. A code rollback leaves stored grants and subscriptions in place.
+### Rolling back to a single origin
+
+Run the rollback command **from this checkout**. Earlier versions route requests by path alone.
+A direct dashboard rollback or raw Wrangler command skips these checks.
+
+1. Stop other deployments and routing changes. Detach the Custom Domain and any gateway routes
+   in its zone. Keep Access in place. Wait for DNS and routing changes to propagate and verify
+   that the custom hostname no longer reaches this Worker.
+2. Run `npm run rollback` with the existing `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`.
+   This read-only check requires a single active version, an active zone in that account,
+   no gateway route in the zone, and no DNS record or Custom Domain at the exact hostname.
+   Missing permissions and incomplete responses block the operation.
+3. For retirement, identify custom grants on the original dashboard by the full
+   `https://mcp.yician0629.com/mcp` resource. Handle authorized revocations and webhook cleanup
+   separately. The command leaves stored grants and subscriptions intact.
+4. Check the intended full version IDs with `npm run rollback -- CURRENT_ID OLDER_ID`.
+   Only `npm run rollback -- CURRENT_ID OLDER_ID --apply` repeats the checks and sends a traffic
+   change. It checks the resulting deployment without forcing secret changes or retrying writes.
+   Cloudflare routing and traffic updates are separate operations. Keep changes serialized until
+   the original issuer, existing clients and traffic have been verified.
 
 ## Secrets
 
