@@ -7,11 +7,32 @@ import { fail, ok } from "./admin/ops.ts";
 import { admin } from "./admin/route.ts";
 import type { AdminContext, BackendId, BackendStatus, FlowId, GrantId, GrantView, PendingFlowView, Result, ServerEntry, SubscriptionId, SubscriptionView } from "./admin/ops.ts";
 export const ISSUER = "https://mcp-gateway.yulin0629.workers.dev";
+export const CUSTOM_ISSUER = "https://mcp.yician0629.com";
+type Issuer = typeof ISSUER | typeof CUSTOM_ISSUER;
 export const RESOURCE = `${ISSUER}/mcp`;
+const CUSTOM_RESOURCE = `${CUSTOM_ISSUER}/mcp`;
 // A connector that should act on the owner's machines (shell, servers registered as machines) and nothing else uses this resource
 // (claude.ai refuses a second connector with the same URL). On the main resource, "all" also reaches the machines.
 export const MACHINES_RESOURCE = `${ISSUER}/machines/mcp`;
-const RESOURCES = [RESOURCE, MACHINES_RESOURCE];
+export const OAUTH_PATHS = ["/oauth/register", "/oauth/authorize", "/oauth/approve", "/oauth/token", "/oauth/revoke"];
+export function isIssuer(origin: string): origin is Issuer {
+  return origin === ISSUER || origin === CUSTOM_ISSUER;
+}
+function serves(issuer: Issuer, resource: string): boolean {
+  return issuer === ISSUER ? resource === RESOURCE || resource === MACHINES_RESOURCE : resource === CUSTOM_RESOURCE;
+}
+// Old alarms count expired registrations by the client: prefix. Escape client input so it cannot
+// supply the namespace separator. Existing base64url ids keep their original keys.
+function clientKey(issuer: Issuer, id: string): string {
+  return (issuer === ISSUER ? "client:" : "client:custom:") + encodeURIComponent(id);
+}
+// Only original flows may appear under flow: for pairing in the dashboard, even after rollback.
+function flowKey(issuer: Issuer, id: string): string {
+  return (issuer === ISSUER ? "flow:" : "custom:flow:") + id;
+}
+function grantClient(store: OAuthTransaction, family: Family) {
+  return store.get<Client>(clientKey(family.resource === CUSTOM_RESOURCE ? CUSTOM_ISSUER : ISSUER, family.client));
+}
 // The machines resource only ever carries the machines profile, and the main resource never carries it.
 export function profilesFor(resource: string): string[] {
   return resource === MACHINES_RESOURCE ? ["machines"] : PROFILES.filter((p) => p !== "machines");
@@ -142,16 +163,16 @@ export function clientTag(redirect: string | undefined): string | undefined {
   if (host.endsWith(".googleusercontent.com")) return "gemini-web";
   return undefined;
 }
-export function discovery(path: string): Response | null {
-  const resource = path === "/.well-known/oauth-protected-resource" || path === "/.well-known/oauth-protected-resource/mcp" ? RESOURCE
-    : path === "/.well-known/oauth-protected-resource/machines/mcp" ? MACHINES_RESOURCE : null;
+export function discovery(path: string, issuer: Issuer = ISSUER): Response | null {
+  const resource = path === "/.well-known/oauth-protected-resource" || path === "/.well-known/oauth-protected-resource/mcp" ? `${issuer}/mcp`
+    : issuer === ISSUER && path === "/.well-known/oauth-protected-resource/machines/mcp" ? MACHINES_RESOURCE : null;
   if (resource) {
-    return json({ resource, authorization_servers: [ISSUER], scopes_supported: [SCOPE], bearer_methods_supported: ["header"] });
+    return json({ resource, authorization_servers: [issuer], scopes_supported: [SCOPE], bearer_methods_supported: ["header"] });
   }
   if (path === "/.well-known/oauth-authorization-server") {
-    return json({ issuer: ISSUER, authorization_endpoint: `${ISSUER}/oauth/authorize`,
-      token_endpoint: `${ISSUER}/oauth/token`, registration_endpoint: `${ISSUER}/oauth/register`,
-      revocation_endpoint: `${ISSUER}/oauth/revoke`, scopes_supported: [SCOPE],
+    return json({ issuer, authorization_endpoint: `${issuer}/oauth/authorize`,
+      token_endpoint: `${issuer}/oauth/token`, registration_endpoint: `${issuer}/oauth/register`,
+      revocation_endpoint: `${issuer}/oauth/revoke`, scopes_supported: [SCOPE],
       response_types_supported: ["code"], grant_types_supported: ["authorization_code", "refresh_token"],
       token_endpoint_auth_methods_supported: ["none"], code_challenge_methods_supported: ["S256"],
       authorization_response_iss_parameter_supported: true });
@@ -159,7 +180,8 @@ export function discovery(path: string): Response | null {
   return null;
 }
 export function challenge(resource = RESOURCE): string {
-  return `Bearer resource_metadata="${ISSUER}/.well-known/oauth-protected-resource${new URL(resource).pathname}", scope="${SCOPE}"`;
+  const { origin, pathname } = new URL(resource);
+  return `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource${pathname}", scope="${SCOPE}"`;
 }
 export function oauthStub(env: AuthEnv): DurableObjectStub | undefined {
   return env.OAUTH_STATE?.get(env.OAUTH_STATE.idFromName("oauth"));
@@ -182,12 +204,14 @@ export function resetRegistry(): void { registryLoaded = 0; setRegistered([]); }
 
 export interface Principal { id: string; profile: string; client?: string; label?: string }
 export async function authenticate(request: Request, env: AuthEnv, resource = RESOURCE): Promise<Principal | null> {
+  const { origin } = new URL(request.url);
+  if (!isIssuer(origin) || !serves(origin, resource)) return null;
   const match = /^Bearer\s+(\S+)$/i.exec(request.headers.get("Authorization")?.trim() ?? "");
   // Credentials in query strings are deliberately rejected. Every credential is an OAuth access token.
   if (!match || match[1].length > 512) return null;
   const stub = oauthStub(env);
   if (!stub) return null;
-  const response = await stub.fetch(`${ISSUER}/internal/verify?resource=${encodeURIComponent(resource)}`, { method: "POST", body: match[1] });
+  const response = await stub.fetch(`${origin}/internal/verify?resource=${encodeURIComponent(resource)}`, { method: "POST", body: match[1] });
   return response.status === 200 ? await response.json() as Principal : null;
 }
 
@@ -248,11 +272,15 @@ export class OAuthState {
   }
 
   async fetch(request: Request): Promise<Response> {
-    const path = new URL(request.url).pathname;
+    const { origin: issuer, pathname: path, searchParams } = new URL(request.url);
+    if (!isIssuer(issuer) || (issuer !== ISSUER && path !== "/internal/verify" && !OAUTH_PATHS.includes(path))) {
+      return error("invalid_request", 404);
+    }
     const generation = this.env.OAUTH_GENERATION;
     if (!generation) return error("temporarily_unavailable", 503);
     if (path === "/internal/verify" && request.method === "POST") {
-      const resource = new URL(request.url).searchParams.get("resource") ?? RESOURCE;
+      const resource = searchParams.get("resource") ?? RESOURCE;
+      if (!serves(issuer, resource)) return new Response(null, { status: 401 });
       const key = `access:${await digest(await request.text())}`;
       const token = await this.storage.get<Token>(key);
       const family = token ? await this.storage.get<Family>(`family:${token.family}`) : undefined;
@@ -261,7 +289,7 @@ export class OAuthState {
         await equal(family.generation, generation);
       if (!valid) return new Response(null, { status: 401 });
       // Families issued before tags were stored fall back to the first registered callback.
-      const client = family.tag ?? clientTag((await this.storage.get<Client>(`client:${family.client}`))?.redirects[0]);
+      const client = family.tag ?? clientTag((await grantClient(this.storage, family))?.redirects[0]);
       return json({ id: token.family, profile: family.profile, client, ...(family.label ? { label: family.label } : {}) } satisfies Principal);
     }
     if (path === "/internal/dispatch-access" && request.method === "POST") {
@@ -289,17 +317,20 @@ export class OAuthState {
     }
     if (await this.storage.getAlarm() === null) await this.storage.setAlarm(Date.now() + 60 * 60 * 1000);
     try {
-      if (path === "/oauth/register" && request.method === "POST") return await this.register(request);
-      if (path === "/oauth/authorize" && request.method === "GET") return await this.begin(request);
-      if (path === "/oauth/approve" && request.method === "GET") return await this.confirm(request);
-      if (path === "/oauth/approve" && request.method === "POST") return await this.approve(request);
+      if (path === "/oauth/register" && request.method === "POST") return await this.register(request, issuer);
+      if (path === "/oauth/authorize" && request.method === "GET") return await this.begin(request, issuer);
+      if (path === "/oauth/approve" && (request.method === "GET" || request.method === "POST")) {
+        const app = issuer === ISSUER ? "original" : "custom";
+        if (await accessCaller(request, this.env, app) !== "owner") return error("access_denied", 403);
+        return request.method === "GET" ? await this.confirm(request, issuer) : await this.approve(request, issuer);
+      }
       if (path === "/oauth/continue" && request.method === "GET") return await this.decided(request);
       if (path === "/oauth/continue" && request.method === "POST") return await this.collect(request);
       if (path === "/oauth/wait.js" && request.method === "GET") {
         return new Response(WAIT_SCRIPT, { headers: { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff" } });
       }
-      if (path === "/oauth/token" && request.method === "POST") return await this.token(request);
-      if (path === "/oauth/revoke" && request.method === "POST") return await this.revoke(request);
+      if (path === "/oauth/token" && request.method === "POST") return await this.token(request, issuer);
+      if (path === "/oauth/revoke" && request.method === "POST") return await this.revoke(request, issuer);
       if (path === "/backends" || path.startsWith("/backends/")) return await this.backends(request, path);
       return error("invalid_request", 404);
     } catch (err) {
@@ -308,7 +339,7 @@ export class OAuthState {
     }
   }
 
-  private async register(request: Request): Promise<Response> {
+  private async register(request: Request, issuer: Issuer): Promise<Response> {
     if (!await this.limit(request, "register", 30) || !await this.limit(request, "register-all", 120, true)) return error("slow_down", 429);
     const body = await request.json() as Record<string, unknown>;
     if (!body || typeof body !== "object") return error("invalid_client_metadata");
@@ -339,7 +370,7 @@ export class OAuthState {
       const count = await store.get<number>("client-count") ?? 0;
       if (count >= 10000) return false;
       await store.put("client-count", count + 1);
-      await store.put<Client>(`client:${id}`, { redirects, name, expires: Date.now() + 24 * 60 * 60 * 1000 });
+      await store.put<Client>(clientKey(issuer, id), { redirects, name, expires: Date.now() + 24 * 60 * 60 * 1000 });
       return true;
     });
     if (!created) return error("temporarily_unavailable", 503);
@@ -347,41 +378,40 @@ export class OAuthState {
       client_name: name, token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] }, 201);
   }
 
-  private async begin(request: Request): Promise<Response> {
+  private async begin(request: Request, issuer: Issuer): Promise<Response> {
     if (!await this.limit(request, "authorize", 60)) return error("slow_down", 429);
     const params = new URL(request.url).searchParams;
     if ([...params.keys()].some((key) => params.getAll(key).length !== 1)) return error("invalid_request");
     const clientId = params.get("client_id") ?? "";
-    const client = await this.storage.get<Client>(`client:${clientId}`);
+    const client = await this.storage.get<Client>(clientKey(issuer, clientId));
     const redirect = params.get("redirect_uri") ?? "";
     if (!live(client) || !client.redirects.includes(redirect)) return error("invalid_request");
     const challenge = params.get("code_challenge") ?? "";
     if (params.get("response_type") !== "code" || params.get("code_challenge_method") !== "S256" ||
-      !/^[A-Za-z0-9_-]{43}$/.test(challenge) || !RESOURCES.includes(params.get("resource") ?? "") ||
+      !/^[A-Za-z0-9_-]{43}$/.test(challenge) || !serves(issuer, params.get("resource") ?? "") ||
       (params.get("scope") !== null && params.get("scope") !== SCOPE) || (params.get("state")?.length ?? 0) > 2048) {
       return error("invalid_request");
     }
     const resource = params.get("resource")!;
     const id = random();
     const csrf = random();
-    const pairing = pairingCode();
-    await this.storage.put<Flow>(`flow:${id}`, { client: clientId, redirect, state: params.get("state") ?? "", challenge,
+    const pairing = issuer === ISSUER ? pairingCode() : undefined;
+    await this.storage.put<Flow>(flowKey(issuer, id), { client: clientId, redirect, state: params.get("state") ?? "", challenge,
       csrf: await digest(csrf), resource, pairing, expires: Date.now() + FLOW_MS });
     // The approval itself is behind Cloudflare Access, so the link may pass through its login first. A browser
     // without that login waits here instead, while the owner approves in the dashboard of another browser.
     return page(`<h1>授權 MCP Gateway</h1><p>應用程式：${escape(client.name)}（${escape(new URL(redirect).origin)}）</p>
       <p>允許這個應用程式經閘道使用 MCP 工具。核准前要先用 Cloudflare Access 登入。</p>
-      <p><a href="/oauth/approve?flow=${id}">登入並核准</a></p>${handoff(id, pairing)}`, handoffPolicy(redirect),
+      <p><a href="/oauth/approve?flow=${id}">登入並核准</a></p>${pairing ? handoff(id, pairing) : ""}`, pairing ? handoffPolicy(redirect) : "form-action 'none'",
       `${COOKIE}${id}=${csrf}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600`);
   }
 
   // GET /oauth/approve?flow=: the confirmation page, behind Access. It changes nothing.
-  private async confirm(request: Request): Promise<Response> {
-    if (await accessCaller(request, this.env) !== "owner") return error("access_denied", 403);
+  private async confirm(request: Request, issuer: Issuer): Promise<Response> {
     const id = new URL(request.url).searchParams.get("flow") ?? "";
-    const flow = await this.storage.get<Flow>(`flow:${id}`);
-    const client = live(flow) ? await this.storage.get<Client>(`client:${flow.client}`) : undefined;
-    if (!live(flow) || !live(client)) {
+    const flow = await this.storage.get<Flow>(flowKey(issuer, id));
+    const client = live(flow) ? await this.storage.get<Client>(clientKey(issuer, flow.client)) : undefined;
+    if (!live(flow) || !live(client) || !serves(issuer, flow.resource ?? RESOURCE)) {
       return page("<h1>授權已過期</h1><p>回到應用程式重新連接。</p>", "form-action 'none'", undefined, 400);
     }
     const resource = flow.resource ?? RESOURCE;
@@ -400,11 +430,10 @@ export class OAuthState {
   // POST /oauth/approve, behind Access. From the confirmation page (Origin is the gateway): the flow must
   // belong to this browser (CSRF cookie) and the answer is a redirect. From a script (no Origin, e.g. curl with
   // the Access session cookie): the caller started the flow itself, and the answer is {"redirect": ...}.
-  // Any other Origin is a cross-site form and is refused.
-  private async approve(request: Request): Promise<Response> {
-    if (await accessCaller(request, this.env) !== "owner") return error("access_denied", 403);
+  // Only the original issuer supports scripted approval. The custom issuer always requires the browser cookie.
+  private async approve(request: Request, issuer: Issuer): Promise<Response> {
     const origin = request.headers.get("Origin");
-    if (origin !== null && origin !== ISSUER) return error("invalid_request", 403);
+    if (origin !== issuer && !(origin === null && issuer === ISSUER)) return error("invalid_request", 403);
     const params = await form(request);
     if (!params) return error("invalid_request");
     const id = params.get("flow") ?? "";
@@ -412,10 +441,10 @@ export class OAuthState {
     if (decision !== "approve" && decision !== "deny") return error("invalid_request");
     const answer = { denied: decision === "deny", profile: params.get("profile") };
     if (origin === null) {
-      const outcome = await this.finish(id, answer, null);
+      const outcome = await this.finish(issuer, id, answer, null);
       return outcome && outcome !== "pending" ? json({ redirect: outcome.redirect }) : error("invalid_request");
     }
-    const outcome = await this.finish(id, answer, await digest(flowCookie(request, id)));
+    const outcome = await this.finish(issuer, id, answer, await digest(flowCookie(request, id)));
     if (!outcome || outcome === "pending") return error("invalid_request", 403);
     return toCallback(id, outcome.redirect);
   }
@@ -438,7 +467,7 @@ export class OAuthState {
     const params = await form(request);
     if (!params) return error("invalid_request");
     const id = params.get("flow") ?? "";
-    const outcome = await this.finish(id, null, await digest(flowCookie(request, id)));
+    const outcome = await this.finish(ISSUER, id, null, await digest(flowCookie(request, id)));
     if (outcome === "pending") {
       const flow = await this.storage.get<Flow>(`flow:${id}`);
       if (!live(flow)) return error("invalid_request", 403);
@@ -453,25 +482,26 @@ export class OAuthState {
   // answer null = use the decision the dashboard recorded on the flow; "pending" while there is none.
   // csrfHash null = a script approved the flow it started, so no browser cookie binds it.
   // profile null = the default of the flow's resource; a profile the resource does not carry refuses the approval.
-  private async finish(id: string, answer: { denied: boolean; profile: string | null } | null, csrfHash: string | null): Promise<{ redirect: string } | "pending" | undefined> {
+  private async finish(issuer: Issuer, id: string, answer: { denied: boolean; profile: string | null } | null, csrfHash: string | null): Promise<{ redirect: string } | "pending" | undefined> {
     const generation = this.env.OAUTH_GENERATION!;
     const code = random();
     const key = `code:${await digest(code)}`;
     let denied = false;
     const flow = await this.storage.transaction(async (store) => {
-      const value = await store.get<Flow>(`flow:${id}`);
+      const value = await store.get<Flow>(flowKey(issuer, id));
       if (!live(value) || (csrfHash !== null && value.csrf !== csrfHash)) return undefined;
       const recorded = value.approved;
       // A recorded decision is collected only by the flow's browser, never by a script.
       if (!answer && (!recorded || csrfHash === null)) return recorded ? undefined : "pending" as const;
       const resource = value.resource ?? RESOURCE; // flows from before /machines/mcp existed
+      if (!serves(issuer, resource)) return undefined;
       denied = answer ? answer.denied : "denied" in recorded!;
       const profile = resolveProfile(resource, answer ? answer.profile : "profile" in recorded! ? recorded.profile : null);
       if (!denied && !profile) return undefined;
-      const client = await store.get<Client>(`client:${value.client}`);
+      const client = await store.get<Client>(clientKey(issuer, value.client));
       if (!live(client)) return undefined;
-      if (!denied) await store.put(`client:${value.client}`, { ...client, expires: Number.MAX_SAFE_INTEGER });
-      await store.delete(`flow:${id}`);
+      if (!denied) await store.put(clientKey(issuer, value.client), { ...client, expires: Number.MAX_SAFE_INTEGER });
+      await store.delete(flowKey(issuer, id));
       if (!denied) await store.put<Code>(key, { ...value, resource, generation, profile: profile!, expires: Date.now() + CODE_MS });
       return value;
     });
@@ -479,7 +509,7 @@ export class OAuthState {
     const callback = new URL(flow.redirect);
     callback.searchParams.set(denied ? "error" : "code", denied ? "access_denied" : code);
     if (flow.state) callback.searchParams.set("state", flow.state);
-    callback.searchParams.set("iss", ISSUER);
+    callback.searchParams.set("iss", issuer);
     return { redirect: callback.href };
   }
 
@@ -541,7 +571,8 @@ export class OAuthState {
     const active = family.refreshed ?? family.created;
     return {
       id: id as GrantId, tag: family.tag ?? clientTag(client?.redirects[0]), clientName: client?.name ?? "MCP client",
-      ...(family.label ? { label: family.label } : {}), resource: new URL(resource).pathname, profile: family.profile, allowedProfiles: profilesFor(resource),
+      ...(family.label ? { label: family.label } : {}), resource: resource === CUSTOM_RESOURCE ? resource : new URL(resource).pathname,
+      profile: family.profile, allowedProfiles: profilesFor(resource),
       ...(family.created ? { approvedAt: family.created } : {}), ...(active ? { lastActiveAt: active } : {}), expiresAt: family.expires,
       // The same conditions /internal/verify refuses a token for.
       revoked: family.revoked || family.generation !== this.env.OAUTH_GENERATION || !profilesFor(resource).includes(family.profile),
@@ -552,7 +583,7 @@ export class OAuthState {
   private async grants(): Promise<GrantView[]> {
     const views: GrantView[] = [];
     for (const [key, family] of await this.storage.list<Family>({ prefix: "family:" })) {
-      if (live(family)) views.push(this.grantView(key.slice("family:".length), family, await this.storage.get<Client>(`client:${family.client}`)));
+      if (live(family)) views.push(this.grantView(key.slice("family:".length), family, await grantClient(this.storage, family)));
     }
     return views.sort((a, b) => Number(a.revoked) - Number(b.revoked) || (b.approvedAt ?? 0) - (a.approvedAt ?? 0));
   }
@@ -562,7 +593,7 @@ export class OAuthState {
     const result = await this.storage.transaction(async (store): Promise<Result<GrantView>> => {
       const family = await store.get<Family>(`family:${id}`);
       if (!live(family)) return fail("not_found", "grant: no such connector");
-      const client = await store.get<Client>(`client:${family.client}`);
+      const client = await grantClient(store, family);
       if (this.grantView(id, family, client).revoked) return fail("conflict", "grant: the connector is revoked");
       const allowed = profilesFor(family.resource ?? RESOURCE);
       if (change.profile !== undefined && !allowed.includes(change.profile)) return fail("invalid", `profile: this connector's resource carries ${allowed.join(", ")}`);
@@ -594,7 +625,7 @@ export class OAuthState {
     return this.storage.transaction(async (store): Promise<Result<GrantView>> => {
       const family = await store.get<Family>(`family:${id}`);
       if (!live(family)) return fail("not_found", "grant: no such connector");
-      const client = await store.get<Client>(`client:${family.client}`);
+      const client = await grantClient(store, family);
       // A replayed refresh token or the client's own revocation is not the owner's mistake to undo.
       // debt: a grant revoked before revokedBy existed carries no reason and is restorable; ceiling: such grants
       // expire within SESSION_MS of 2026-12-02, upgrade: none needed after that.
@@ -736,13 +767,13 @@ export class OAuthState {
     return answer as Record<string, unknown>;
   }
 
-  private async token(request: Request): Promise<Response> {
+  private async token(request: Request, issuer: Issuer): Promise<Response> {
     if (!await this.limit(request, "token", 120)) return error("slow_down", 429);
     const params = await form(request);
     const resource = params?.get("resource") ?? "";
-    if (!params || !RESOURCES.includes(resource) || params.has("client_secret") || request.headers.has("Authorization")) return error("invalid_request");
+    if (!params || !serves(issuer, resource) || params.has("client_secret") || request.headers.has("Authorization")) return error("invalid_request");
     const clientId = params.get("client_id") ?? "";
-    if (!live(await this.storage.get<Client>(`client:${clientId}`))) return error("invalid_client");
+    if (!live(await this.storage.get<Client>(clientKey(issuer, clientId)))) return error("invalid_client");
     const grant = params.get("grant_type");
     if (grant !== "authorization_code" && grant !== "refresh_token") return error("unsupported_grant_type");
     if (params.has("scope") && params.get("scope") !== SCOPE) return error("invalid_scope");
@@ -794,7 +825,7 @@ export class OAuthState {
     return json({ access_token: access, token_type: "Bearer", expires_in: result, refresh_token: refresh, scope: SCOPE });
   }
 
-  private async revoke(request: Request): Promise<Response> {
+  private async revoke(request: Request, issuer: Issuer): Promise<Response> {
     if (!await this.limit(request, "revoke", 120)) return error("slow_down", 429);
     const params = await form(request);
     if (!params) return error("invalid_request");
@@ -802,7 +833,9 @@ export class OAuthState {
     await this.storage.transaction(async (store) => {
       const token = await store.get<Token>(`refresh:${hash}`) ?? await store.get<Token>(`access:${hash}`);
       const family = token ? await store.get<Family>(`family:${token.family}`) : undefined;
-      if (token && live(family) && family.client === params.get("client_id")) await store.put(`family:${token.family}`, { ...family, revoked: true, revokedBy: "client" });
+      if (token && live(family) && serves(issuer, family.resource) && family.client === params.get("client_id")) {
+        await store.put(`family:${token.family}`, { ...family, revoked: true, revokedBy: "client" });
+      }
     });
     return json({});
   }

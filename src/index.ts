@@ -1,6 +1,6 @@
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { createServer } from "./mcp.ts";
-import { authenticate, challenge, discovery, loadRegistered, MACHINES_RESOURCE, oauthStub, RESOURCE } from "./oauth.ts";
+import { authenticate, challenge, discovery, isIssuer, ISSUER, loadRegistered, MACHINES_RESOURCE, oauthStub, OAUTH_PATHS } from "./oauth.ts";
 import type { UpstreamEnv } from "./upstream.ts";
 export { OAuthState } from "./oauth.ts";
 export { EventHub } from "./events.ts";
@@ -21,24 +21,29 @@ function withCors(headers?: HeadersInit): Headers {
 
 export default {
   async fetch(request: Request, env: Env) {
-    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: withCors() });
-    const url = new URL(request.url);
+    const { origin, pathname: path } = new URL(request.url);
+    if (!isIssuer(origin)) return new Response("Not found", { status: 404 });
+    const original = origin === ISSUER;
+    const oauth = OAUTH_PATHS.includes(path);
+    if (request.method === "OPTIONS" && (original || oauth || path === "/mcp" || discovery(path, origin))) {
+      return new Response(null, { status: 204, headers: withCors() });
+    }
 
-    if (request.method === "GET" && url.pathname === "/") {
+    if (request.method === "GET" && original && path === "/") {
       return new Response("mcp-gateway ok", { status: 200, headers: withCors({ "Content-Type": "text/plain; charset=utf-8" }) });
     }
     if (request.method === "GET") {
-      const metadata = discovery(url.pathname);
+      const metadata = discovery(path, origin);
       if (metadata) return metadata;
     }
-    if (["/oauth/register", "/oauth/authorize", "/oauth/approve", "/oauth/continue", "/oauth/wait.js", "/oauth/token", "/oauth/revoke", "/backends"].includes(url.pathname) ||
-      url.pathname.startsWith("/backends/") || url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
+    if (oauth || (original && (path === "/oauth/continue" || path === "/oauth/wait.js" ||
+      path === "/backends" || path.startsWith("/backends/") || path === "/admin" || path.startsWith("/admin/")))) {
       const stub = oauthStub(env);
       if (!stub) return new Response("OAuth storage unavailable", { status: 503 });
       return stub.fetch(request);
     }
     // /machines/mcp is the same server, reachable only with a grant made for that resource (profile machines).
-    const resource = url.pathname === "/mcp" ? RESOURCE : url.pathname === "/machines/mcp" ? MACHINES_RESOURCE : null;
+    const resource = path === "/mcp" ? `${origin}/mcp` : original && path === "/machines/mcp" ? MACHINES_RESOURCE : null;
     if (resource) {
       const principal = await authenticate(request, env, resource);
       if (!principal) {

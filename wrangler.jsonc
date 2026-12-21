@@ -2,6 +2,8 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "mcp-gateway",
   "main": "src/index.ts",
+  // Keep the original issuer reachable when a Custom Domain is bound.
+  "workers_dev": true,
   "compatibility_date": "2026-08-28",
   "compatibility_flags": ["nodejs_compat"],
   // Keeps the tools/call log lines from src/mcp.ts (who called which backend tool). Invocation logs are off:

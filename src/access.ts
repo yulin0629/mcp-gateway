@@ -5,8 +5,10 @@
 export interface AccessEnv {
   /** The Access team domain, e.g. "<team>.cloudflareaccess.com". */
   ACCESS_TEAM_DOMAIN?: string;
-  /** The Application Audience (AUD) tag of the Access app in front of /oauth/approve. */
+  /** Application Audience (AUD) of the original app guarding approval, registry and admin. */
   ACCESS_AUD?: string;
+  /** Separate owner-only Access application for the custom domain's approval page. */
+  CUSTOM_ACCESS_AUD?: string;
 }
 interface Jwk { kid?: string; kty?: string; n?: string; e?: string }
 
@@ -35,9 +37,13 @@ function bytes(part: string): Uint8Array {
 export type AccessCaller = "owner" | "service";
 
 /** Who passed Access, or null when the JWT is missing or does not verify. */
-export async function accessCaller(request: Request, env: AccessEnv): Promise<AccessCaller | null> {
+export async function accessCaller(request: Request, env: AccessEnv, app: "original" | "custom" = "original"): Promise<AccessCaller | null> {
   const token = request.headers.get("Cf-Access-Jwt-Assertion") ?? "";
-  if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD || token.length > 8192) return null;
+  // A missing or duplicated new AUD must not change access to the existing app.
+  const custom = env.CUSTOM_ACCESS_AUD !== env.ACCESS_AUD ? env.CUSTOM_ACCESS_AUD : undefined;
+  const expected = app === "original" ? env.ACCESS_AUD : custom;
+  const other = app === "original" ? custom : env.ACCESS_AUD;
+  if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD || !expected || token.length > 8192) return null;
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   try {
@@ -46,7 +52,8 @@ export async function accessCaller(request: Request, env: AccessEnv): Promise<Ac
     const issuer = `https://${env.ACCESS_TEAM_DOMAIN}`;
     const now = Date.now() / 1000;
     const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-    if (header.alg !== "RS256" || typeof header.kid !== "string" || claims.iss !== issuer || !audiences.includes(env.ACCESS_AUD) ||
+    if (header.alg !== "RS256" || typeof header.kid !== "string" || claims.iss !== issuer ||
+      !audiences.includes(expected) || (other && audiences.includes(other)) ||
       typeof claims.exp !== "number" || claims.exp <= now || (typeof claims.nbf === "number" && claims.nbf > now + 60)) return null;
     const caller: AccessCaller | null = typeof claims.email === "string" && claims.email ? "owner"
       : typeof claims.common_name === "string" && claims.common_name ? "service" : null;
