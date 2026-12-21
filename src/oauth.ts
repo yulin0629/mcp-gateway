@@ -833,7 +833,7 @@ export class OAuthState {
     await this.storage.transaction(async (store) => {
       const token = await store.get<Token>(`refresh:${hash}`) ?? await store.get<Token>(`access:${hash}`);
       const family = token ? await store.get<Family>(`family:${token.family}`) : undefined;
-      if (token && live(family) && serves(issuer, family.resource) && family.client === params.get("client_id")) {
+      if (token && live(family) && serves(issuer, family.resource ?? RESOURCE) && family.client === params.get("client_id")) {
         await store.put(`family:${token.family}`, { ...family, revoked: true, revokedBy: "client" });
       }
     });

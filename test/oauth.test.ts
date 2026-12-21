@@ -575,6 +575,27 @@ for (const issuer of [ISSUER, custom]) {
   });
 }
 
+test("only the original issuer can revoke an old grant that has no resource field", async () => {
+  const f = setup();
+  const { client, code } = await f.grant();
+  const { refresh_token } = await (await f.exchange(client, code)).json();
+  const token = await f.storage.get<any>(`refresh:${await digest(refresh_token)}`);
+  const key = `family:${token.family}`;
+  const family = await f.storage.get<any>(key);
+  delete family.resource;
+  await f.storage.put(key, family);
+
+  const revoked = async () => {
+    const response = await f.gateway("/admin/api/list_connectors", { headers: ACCESS });
+    return (await response.json()).value[0].revoked;
+  };
+  const params = { token: refresh_token, client_id: client };
+  assert.equal((await setup(custom, f.storage).post("/oauth/revoke", params)).status, 200);
+  assert.equal(await revoked(), false);
+  assert.equal((await f.post("/oauth/revoke", params)).status, 200);
+  assert.equal(await revoked(), true);
+});
+
 test("dual origins require a dedicated owner Access audience at the custom approval page", async () => {
   const f = setup(custom);
   const client = (await f.register()).body.client_id;
