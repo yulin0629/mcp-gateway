@@ -248,30 +248,31 @@ Access settings, `OAUTH_GENERATION` and Durable Object bindings. Deploy the host
 all traffic first. Keep `workers_dev: true` and bind the exact Custom Domain to the same Worker.
 Limit any Browser Integrity Check exception to the affected methods and paths on the custom host.
 
-Local development uses `npm run dev`. Wrangler runs locally and presents the original HTTPS
-origin to both the Worker and OAuth storage. Keep test requests on the local listener. Discovery
-advertises the real issuer, so do not follow those URLs with local test data.
+Local development uses `npm run dev`. Wrangler's `--local` disables remote bindings.
+`--local-upstream` sets the URL seen by the local handler and its OAuth storage. Discovery
+still advertises the real issuer. Keep test requests on the local listener and do not
+follow advertised endpoints with test data.
 
 ### Rolling back to a single origin
 
-Run the rollback command **from this checkout**. Earlier versions route requests by path alone.
-A direct dashboard rollback or raw Wrangler command skips these checks.
+Older code routes requests by path alone. Keep the current checkout for the following
+checks. A direct dashboard or Wrangler rollback bypasses them.
 
-1. Stop other deployments and routing changes. Detach the Custom Domain and any gateway routes
-   in its zone. Keep Access in place. Wait for DNS and routing changes to propagate and verify
-   that the custom hostname no longer reaches this Worker.
-2. Run `npm run rollback` with the existing `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`.
-   This read-only check requires a single active version, an active zone in that account,
-   no gateway route in the zone, and no DNS record or Custom Domain at the exact hostname.
-   Missing permissions and incomplete responses block the operation.
-3. For retirement, identify custom grants on the original dashboard by the full
-   `https://mcp.yician0629.com/mcp` resource. Handle authorized revocations and webhook cleanup
-   separately. The command leaves stored grants and subscriptions intact.
-4. Check the intended full version IDs with `npm run rollback -- CURRENT_ID OLDER_ID`.
-   Only `npm run rollback -- CURRENT_ID OLDER_ID --apply` repeats the checks and sends a traffic
-   change. It checks the resulting deployment without forcing secret changes or retrying writes.
-   Cloudflare routing and traffic updates are separate operations. Keep changes serialized until
-   the original issuer, existing clients and traffic have been verified.
+1. Pause other deployments and routing changes. Disconnect the Custom Domain and gateway
+   routes in its zone. Retain Access and verify that the custom hostname no longer reaches
+   the Worker after DNS and routing changes propagate.
+2. Run `npm run rollback:check` with the existing `CLOUDFLARE_ACCOUNT_ID` and
+   `CLOUDFLARE_API_TOKEN`. The check reads the workers.dev subdomain, active zone, routes,
+   exact Custom Domain and DNS records, and active deployment. A remaining binding,
+   split traffic, missing permission or incomplete inventory blocks rollback.
+3. For retirement, identify custom grants by the full `https://mcp.yician0629.com/mcp`
+   resource on the original dashboard. Handle authorized revocation and webhook cleanup
+   separately. A rollback leaves grants and subscriptions in storage.
+4. Immediately before an authorized rollback, run
+   `npm run rollback:check -- CURRENT_ID OLDER_ID` with the two full version IDs.
+   Stop on a nonzero exit or any intervening change. The check never changes traffic.
+   Keep the maintenance window exclusive, confirm the same live and target IDs in
+   Cloudflare, and verify the original issuer, traffic and existing clients afterward.
 
 ## Secrets
 

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { rollback } from "../scripts/rollback.mjs";
+import { checkRollback } from "../scripts/rollback.mjs";
 
 const account = "a".repeat(32), zone = "b".repeat(32);
 const current = "00000000-0000-4000-8000-000000000002";
@@ -12,35 +12,28 @@ const dnsPath = `/zones/${zone}/dns_records?name=${host}`;
 const routePath = `/zones/${zone}/workers/routes`;
 const script = `/accounts/${account}/workers/scripts/mcp-gateway`;
 const deployments = script + "/deployments";
-const args = [current, target, "--apply"];
+const args = [current, target];
 const list = (result: unknown[]) => ({
   result, result_info: { page: 1, count: result.length, total_count: result.length },
 });
 
 function api(overrides: Record<string, unknown> = {}) {
-  let active = current;
-  const writes: unknown[] = [];
+  const writes: string[] = [];
   const request = async (url: string, init: RequestInit) => {
+    if (init.method !== "GET") writes.push(url);
     const prefix = "https://api.cloudflare.com/client/v4";
     assert.equal(init.redirect, "error");
     assert.ok(url.startsWith(prefix));
     const path = url.slice(prefix.length);
-    const traffic = [{ version_id: active, percentage: 100 }];
     const replies: Record<string, any> = {
+      [`/accounts/${account}/workers/subdomain`]: { result: { subdomain: "yulin0629" } },
       [`/zones?name=yician0629.com&account.id=${account}`]: list([{ id: zone, name: "yician0629.com", status: "active", account: { id: account } }]),
       [domainPath]: { ...list([]), errors: null }, [dnsPath]: list([]), [routePath]: { result: [] },
-      [deployments]: { result: { deployments: [{ versions: traffic }] } },
+      [deployments]: { result: { deployments: [current, target].map(version_id => ({ versions: [{ version_id, percentage: 100 }] })) } },
       [script + "/versions/" + target]: { result: { id: target, number: 1 } },
       [script + "/versions/" + current]: { result: { id: current, number: 2 } },
       ...overrides,
     };
-    if (init.method === "POST") {
-      const body = JSON.parse(String(init.body));
-      writes.push({ path, body });
-      active = body.versions[0].version_id;
-      return Response.json({ success: true, errors: [], result: { id: "deployment", versions: body.versions } });
-    }
-    assert.equal(init.method, "GET");
     assert.ok(path in replies, path);
     const reply = replies[path];
     if (reply instanceof Error) throw reply;
@@ -50,32 +43,32 @@ function api(overrides: Record<string, unknown> = {}) {
   return { request, writes };
 }
 
-test("rollback requires detached DNS, no domain and no gateway route in all eight combinations", async () => {
+test("only the detached state passes across all eight DNS, domain and Worker route combinations", async () => {
   for (const dns of [false, true]) for (const domain of [false, true]) for (const route of [false, true]) {
     const { request, writes } = api({
       [dnsPath]: list(dns ? [{ name: host }] : []),
       [domainPath]: list(domain ? [{ hostname: host, service: "mcp-gateway" }] : []),
       [routePath]: { result: route ? [{ pattern: "*.yician0629.com/*", script: "mcp-gateway" }] : [] },
     });
-    if (dns || domain || route) {
-      await assert.rejects(rollback(args, env, request));
-      assert.equal(writes.length, 0);
-    } else {
-      await rollback(args, env, request);
-      assert.deepEqual(writes, [{ path: deployments, body: { strategy: "percentage", versions: [{ version_id: target, percentage: 100 }] } }]);
-    }
+    if (dns || domain || route) await assert.rejects(checkRollback(args, env, request));
+    else assert.equal(await checkRollback(args, env, request), current);
+    assert.deepEqual(writes, []);
   }
 });
 
-test("a check never deploys and an ambiguous or changed environment never permits rollback", async () => {
-  const clean = api({ [routePath]: { result: [{ pattern: "other.yician0629.com/*", script: "other" }] } });
-  await rollback([], env, clean.request);
-  await rollback([current, target], env, clean.request);
-  for (const argv of [[current, target, "--force"], [target, current, "--apply"], [current, current, "--apply"], ["--apply"]]) {
-    await assert.rejects(rollback(argv, env, clean.request));
+test("the check is read-only, recognizes exclusions and rejects wrong accounts and stale versions", async () => {
+  const clean = api({ [routePath]: list([
+    { pattern: "other.yician0629.com/*", script: "other" },
+    { pattern: "other.yician0629.com/static/*" },
+  ]) });
+  assert.equal(await checkRollback([], env, clean.request), current);
+  assert.equal(await checkRollback(args, env, clean.request), current);
+  for (const argv of [[current, target, "--apply"], [target, current], [current, current], ["--apply"]]) {
+    await assert.rejects(checkRollback(argv, env, clean.request));
   }
-  assert.equal(clean.writes.length, 0);
+  assert.deepEqual(clean.writes, []);
   for (const bad of [
+    { [`/accounts/${account}/workers/subdomain`]: { result: { subdomain: "wrong" } } },
     { [domainPath]: { success: false, result: [] } },
     { [domainPath]: { ...list([]), errors: [{ code: 10000 }] } },
     { [domainPath]: { result: [] } },
@@ -89,20 +82,7 @@ test("a check never deploys and an ambiguous or changed environment never permit
     { [script + "/versions/" + target]: { result: { id: target, number: 3 } } },
   ]) {
     const { request, writes } = api(bad);
-    await assert.rejects(rollback(args, env, request));
-    assert.equal(writes.length, 0);
-  }
-});
-
-test("rollback never forces a rejected deployment or reports unverified traffic as success", async () => {
-  for (const reject of [false, true]) {
-    const { request } = api();
-    const posts: string[] = [];
-    await assert.rejects(rollback(args, env, async (url: string, init: RequestInit) => {
-      if (init.method !== "POST") return request(url, init);
-      posts.push(url);
-      return reject ? new Response(null, { status: 400 }) : Response.json({ success: true, errors: [], result: {} });
-    }), /not confirmed/);
-    assert.deepEqual(posts, ["https://api.cloudflare.com/client/v4" + deployments]);
+    await assert.rejects(checkRollback(args, env, request));
+    assert.deepEqual(writes, []);
   }
 });

@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "wrangler dev --local --local-upstream mcp-gateway.yulin0629.workers.dev --upstream-protocol https",
     "deploy": "wrangler deploy",
-    "rollback": "node scripts/rollback.mjs",
+    "rollback:check": "node scripts/rollback.mjs",
     "types": "mkdir -p .wrangler/types && wrangler types .wrangler/types/runtime.d.ts --include-env=false",
     "check": "tsc --noEmit",
     "test": "node --test test/*.test.ts"
