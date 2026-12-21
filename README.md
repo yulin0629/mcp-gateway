@@ -248,6 +248,10 @@ Access settings, `OAUTH_GENERATION` and Durable Object bindings. Deploy the host
 all traffic first. Keep `workers_dev: true` and bind the exact Custom Domain to the same Worker.
 Limit any Browser Integrity Check exception to the affected methods and paths on the custom host.
 
+Local development uses `npm run dev`. Wrangler runs locally and presents the original HTTPS
+origin to both the Worker and OAuth storage. Keep test requests on the local listener. Discovery
+advertises the real issuer, so do not follow those URLs with local test data.
+
 To retire the custom endpoint, disconnect its route first. On the original dashboard, identify its
 grants by the full `https://mcp.yician0629.com/mcp` resource, revoke them individually and check
 their webhook subscriptions. Complete this before reverting the code. The previous version does
