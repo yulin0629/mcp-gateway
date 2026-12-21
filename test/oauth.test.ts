@@ -138,6 +138,24 @@ test("a refused registration logs metadata strings only", async (t) => {
   for (const line of lines) assert.ok(!/secret/.test(line), line);
 });
 
+test("Muse registration accepts only the exact hosted callback", async () => {
+  const f = setup();
+  const callback = "https://agent.meta.ai/api/hatch/oauth/callback";
+  const register = (redirect_uris: string[]) => f.register({ client_name: "Muse", redirect_uris,
+    token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] });
+  const { response, body } = await register([callback]);
+  assert.equal(response.status, 201);
+  assert.deepEqual(body.redirect_uris, [callback]);
+  for (const url of [callback.replace("https:", "http:"), callback.replace("agent.meta.ai", "other.meta.ai"),
+    callback.replace("agent.meta.ai", "muse.ai"), callback.replace("agent.meta.ai", "agent.meta.ai.evil.test"),
+    callback.replace("agent.meta.ai", "agent.meta.ai:443"), `${callback}/`, `${callback}?next=other`, `${callback}#fragment`]) {
+    const rejected = await register([url]);
+    assert.equal(rejected.response.status, 400, url);
+    assert.equal(rejected.body.error, "invalid_client_metadata", url);
+  }
+  assert.equal((await register([callback, "https://other.meta.ai/callback"])).response.status, 400);
+});
+
 test("registration validates callbacks, public client authentication and grants", async () => {
   const f = setup();
   for (const url of ["https://evil.test/callback", `${redirect}?next=evil`, `${redirect}#fragment`, "http://chatgpt.com/connector_platform_oauth_redirect", "https://chatgpt.com.evil.test/connector_platform_oauth_redirect",
@@ -399,17 +417,37 @@ test("a script holding the Access session approves without the consent form and 
   assert.equal((await f.script(flow)).status, 400);
 });
 
-test("the client tag comes from the callback the grant used, not the first registered one", async () => {
-  const f = setup();
-  const client = (await f.register({ redirect_uris: ["https://claude.ai/api/mcp/auth_callback", redirect] })).body.client_id as string;
-  const { flow } = await f.begin(client); // authorizes through the ChatGPT callback, the second one
-  const approved = await f.script(flow);
-  const code = new URL((await approved.json() as { redirect: string }).redirect).searchParams.get("code")!;
-  const tokens = await (await f.exchange(client, code)).json() as { access_token: string; refresh_token: string };
-  assert.equal((await (await f.check(tokens.access_token)).json() as { client?: string }).client, "chatgpt-web");
-  const refreshed = await (await f.refresh(client, tokens.refresh_token)).json() as { access_token: string };
-  assert.equal((await (await f.check(refreshed.access_token)).json() as { client?: string }).client, "chatgpt-web");
-});
+const muse = "https://agent.meta.ai/api/hatch/oauth/callback";
+const claude = "https://claude.ai/api/mcp/auth_callback";
+for (const { callbacks, selected, tag } of [
+  { callbacks: [claude, redirect], selected: redirect, tag: "chatgpt-web" },
+  { callbacks: [muse], selected: muse, tag: "muse-web" },
+  { callbacks: [redirect, muse], selected: muse, tag: "muse-web" },
+  { callbacks: [claude, muse], selected: muse, tag: "muse-web" },
+  { callbacks: [muse, redirect], selected: redirect, tag: "chatgpt-web" },
+]) {
+  test(`client tag follows ${tag} through approval, exchange and refresh with ${callbacks.map(url => new URL(url).host).join(", ")}`, async () => {
+    const f = setup();
+    const client = (await f.register({ redirect_uris: callbacks })).body.client_id as string;
+    const { flow } = await f.begin(client, { redirect_uri: selected });
+    const adminTag = async (op: string) => {
+      const response = await f.send(`/admin/api/${op}`, { headers: ACCESS });
+      assert.equal(response.status, 200);
+      return (await response.json() as { value: { tag?: string }[] }).value[0].tag;
+    };
+    const pending = await adminTag("list_pending");
+    const approved = await f.script(flow);
+    const callback = new URL((await approved.json() as { redirect: string }).redirect);
+    assert.equal(callback.origin + callback.pathname, selected);
+    const exchanged = await f.exchange(client, callback.searchParams.get("code")!, { redirect_uri: selected });
+    const tokens = await exchanged.json() as { access_token: string; refresh_token: string };
+    const verifiedTag = async (token: string) => (await (await f.check(token)).json() as { client?: string }).client;
+    const initial = await verifiedTag(tokens.access_token);
+    const refreshed = await (await f.refresh(client, tokens.refresh_token)).json() as { access_token: string };
+    assert.deepEqual({ pending, initial, refreshed: await verifiedTag(refreshed.access_token), grant: await adminTag("list_connectors") },
+      { pending: tag, initial: tag, refreshed: tag, grant: tag });
+  });
+}
 
 test("the profile chosen at approval follows the grant through refresh; unknown profiles are refused", async () => {
   const f = setup();

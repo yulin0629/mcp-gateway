@@ -135,7 +135,7 @@ whose token or URL secret is missing is reported as "not configured on the gatew
 gateway.
 
 A tool call through an OAuth grant carries the chat product behind it (`claude-web`, `chatgpt-web`, `grok-web`,
-`gemini-web`, from the callback the grant was issued through) in `X-AgentMemory-MCP-Client`; agentmemory adds it to the tags of a
+`gemini-web`, `muse-web`, from the callback the grant was issued through) in `X-AgentMemory-MCP-Client`; agentmemory adds it to the tags of a
 saved lesson and to the `origin.detail` of a saved memory, and the other backends ignore it.
 
 A backend must answer stateless MCP 2026-07-28 requests with Bearer authentication, and every tool must
@@ -205,7 +205,8 @@ read operations. `src/admin/webmcp.ts` is the only file that holds WebMCP names.
 Every client authenticates with an OAuth access token; there is no static token.
 
 - OAuth: DCR + PKCE S256, state in the `OAuthState` Durable Object. Accepted callbacks: ChatGPT,
-  Claude (`claude.ai` and `claude.com`), Grok, Gemini (six user-bound `oauth-redirect*.googleusercontent.com`
+  Claude (`claude.ai` and `claude.com`), Grok, Muse (`https://agent.meta.ai/api/hatch/oauth/callback`),
+  Gemini (six user-bound `oauth-redirect*.googleusercontent.com`
   callbacks in one registration, so a registration may carry up to 8). Refused registrations are logged
   (`wrangler tail`) to find a new client's callback. Client ID Metadata Documents are not advertised, because
   ChatGPT switches to them as soon as a server does and its fetch of the metadata has failed before.

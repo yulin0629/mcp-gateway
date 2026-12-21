@@ -118,20 +118,23 @@ function live<T extends Expiring>(value: T | undefined): value is T {
 function escape(value: string): string {
   return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
 }
+const MUSE_CALLBACK = "https://agent.meta.ai/api/hatch/oauth/callback";
 function allowedRedirect(value: unknown): value is string {
   if (typeof value !== "string" || value.length > 512) return false;
   // Exact registered values are checked again at authorization and code exchange.
-  // Only ChatGPT, Claude, Grok and Gemini callbacks are supported; never fetch client-supplied URLs.
+  // Only allow known callbacks and never fetch client-supplied URLs.
   return value === "https://chatgpt.com/connector_platform_oauth_redirect" ||
     /^https:\/\/chatgpt\.com\/connector\/oauth\/[A-Za-z0-9_-]+$/.test(value) ||
     value === "https://claude.ai/api/mcp/auth_callback" ||
     value === "https://claude.com/api/mcp/auth_callback" ||
     value === "https://grok.com/connectors-oauth-exchange-code/" ||
+    value === MUSE_CALLBACK ||
     // Gemini: user-bound callbacks on Google's production, sandbox and test redirect hosts, /r/ and /a/.
     /^https:\/\/oauth-redirect(-sandbox|-test)?\.googleusercontent\.com\/[ra]\/[A-Za-z0-9_-]+$/.test(value);
 }
 // The chat product behind a grant, from its registered callback; agentmemory records it on saved lessons and memories.
 export function clientTag(redirect: string | undefined): string | undefined {
+  if (redirect === MUSE_CALLBACK) return "muse-web";
   const host = redirect ? new URL(redirect).hostname : "";
   if (host === "claude.ai" || host === "claude.com") return "claude-web";
   if (host === "chatgpt.com") return "chatgpt-web";
