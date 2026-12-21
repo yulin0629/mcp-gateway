@@ -1,10 +1,11 @@
 # mcp-gateway
 
-One MCP endpoint in front of the self-hosted MCP servers. Each chat account connects once; a new backend
-is added here and never requires touching the accounts again.
+One gateway for the self-hosted MCP servers. Each chat account connects once per endpoint.
+Adding a backend here requires no change to existing accounts.
 
-Endpoint: `https://mcp-gateway.yulin0629.workers.dev/mcp`, and `https://mcp-gateway.yulin0629.workers.dev/machines/mcp`
-for shell on the owner's machines (see below).
+Keep existing connectors on `https://mcp-gateway.yulin0629.workers.dev/mcp` or
+`https://mcp-gateway.yulin0629.workers.dev/machines/mcp`. Once enabled, the
+[custom domain](#custom-domain) also serves `https://mcp.yician0629.com/mcp`.
 
 ## What a client sees
 
@@ -210,7 +211,7 @@ Every client authenticates with an OAuth access token; there is no static token.
   callbacks in one registration, so a registration may carry up to 8). Refused registrations are logged
   (`wrangler tail`) to find a new client's callback. Client ID Metadata Documents are not advertised, because
   ChatGPT switches to them as soon as a server does and its fetch of the metadata has failed before.
-- Approving a flow: `/oauth/approve` sits behind a Cloudflare Access app (paths `/oauth/approve`, `/backends`
+- On the original host, `/oauth/approve` sits behind a Cloudflare Access app (paths `/oauth/approve`, `/backends`
   and `/admin` on the gateway's hostname; one policy lets the owner in by email code, another lets the
   registration service token in). The Worker also checks the JWT Access adds
   (`Cf-Access-Jwt-Assertion`: signature from the team's certs, issuer, audience, expiry), so a request that did
@@ -225,7 +226,7 @@ Every client authenticates with an OAuth access token; there is no static token.
 
   The response is `{"redirect": "..."}`; send the browser there. A `/machines/mcp` flow needs no `profile`
   (it is always `machines`). A POST with any other `Origin` than the gateway is refused.
-- Approving a flow that started in a browser without the Access login: the consent page shows a six-digit pairing
+- On the original host, a browser without the Access login can use the consent page's six-digit pairing
   code. Approve the row with the same code under "Pending approvals" in the dashboard, then press "繼續" on the
   consent page (with JavaScript it continues by itself). The dashboard only records the decision; the code is issued
   by `POST /oauth/continue`, which is outside Access and answers only the browser that holds the flow's cookie.
@@ -233,13 +234,54 @@ Every client authenticates with an OAuth access token; there is no static token.
   a used one revokes the grant.
 - Every grant carries `OAUTH_GENERATION`; setting a new value revokes every grant at once.
 
+### Custom domain
+
+Each HTTPS origin advertises its own issuer and exact resource. A connector changing hosts must
+register and authorize again. A code, access token or refresh token only works on its issuing host.
+The custom domain requires a browser approval on the same origin. Pairing, script approval,
+`/machines/mcp`, `/admin` and `/backends` stay on the original host. The `all` profile on either
+`/mcp` can still reach machines. Prefer `personal` for a connector that only needs personal tools.
+
+Before binding the hostname, protect `mcp.yician0629.com/oauth/approve` with its own owner-only
+Access application. Set `CUSTOM_ACCESS_AUD` to that application's audience and retain the existing
+Access settings, `OAUTH_GENERATION` and Durable Object bindings. Deploy the host-aware code to
+all traffic first. Keep `workers_dev: true` and bind the exact Custom Domain to the same Worker.
+Limit any Browser Integrity Check exception to the affected methods and paths on the custom host.
+
+Local development uses `npm run dev`. Wrangler's `--local` disables remote bindings.
+`--local-upstream` sets the URL seen by the local handler and its OAuth storage. Discovery
+still advertises the real issuer. Keep test requests on the local listener and do not
+follow advertised endpoints with test data.
+
+### Rolling back to a single origin
+
+Older code routes requests by path alone. Keep the current checkout for the following
+checks. A direct dashboard or Wrangler rollback bypasses them.
+
+1. Pause other deployments and routing changes. Disconnect the Custom Domain and gateway
+   routes in its zone. Retain Access and verify that the custom hostname no longer reaches
+   the Worker after DNS and routing changes propagate.
+2. Run `npm run rollback:check` with the existing `CLOUDFLARE_ACCOUNT_ID` and
+   `CLOUDFLARE_API_TOKEN`. The check reads the workers.dev subdomain, active zone, routes,
+   exact Custom Domain and DNS records, and active deployment. A remaining binding,
+   split traffic, missing permission or incomplete inventory blocks rollback.
+3. For retirement, identify custom grants by the full `https://mcp.yician0629.com/mcp`
+   resource on the original dashboard. Handle authorized revocation and webhook cleanup
+   separately. A rollback leaves grants and subscriptions in storage.
+4. Immediately before an authorized rollback, run
+   `npm run rollback:check -- CURRENT_ID OLDER_ID` with the two full version IDs.
+   Stop on a nonzero exit or any intervening change. The check never changes traffic.
+   Keep the maintenance window exclusive, confirm the same live and target IDs in
+   Cloudflare, and verify the original issuer, traffic and existing clients afterward.
+
 ## Secrets
 
 | Worker secret | Value |
 |---|---|
 | `OAUTH_GENERATION` | stamped on every grant; a new value revokes all of them |
 | `ACCESS_TEAM_DOMAIN` | the Access team domain (`<team>.cloudflareaccess.com`) |
-| `ACCESS_AUD` | the Application Audience (AUD) tag of the Access app in front of `/oauth/approve` |
+| `ACCESS_AUD` | Application Audience (AUD) of the original Access app |
+| `CUSTOM_ACCESS_AUD` | distinct AUD of the custom host's owner-only app. Missing or identical values disable custom approval |
 | `WEBMCP_ORIGIN_TRIAL` | optional: a WebMCP Origin Trial token for the gateway's origin, sent with the dashboard page |
 | `FXTWITTER_TOKEN` | fxtwitter-mcp's `MCP_BEARER_TOKEN` |
 | `REDDITAPIS_TOKEN`, `DISCORD_TOKEN`, `AZURE_BOARDS_TOKEN`, `THREADS_TOKEN`, `FACEBOOK_TOKEN` | the `GATEWAY_TOKEN` secret set on those Workers |

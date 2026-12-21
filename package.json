@@ -6,8 +6,9 @@
   "description": "One MCP endpoint in front of the self-hosted MCP servers: tool search and call, Skills, Events, OAuth",
   "license": "MIT",
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "wrangler dev --local --local-upstream mcp-gateway.yulin0629.workers.dev --upstream-protocol https",
     "deploy": "wrangler deploy",
+    "rollback:check": "node scripts/rollback.mjs",
     "types": "mkdir -p .wrangler/types && wrangler types .wrangler/types/runtime.d.ts --include-env=false",
     "check": "tsc --noEmit",
     "test": "node --test test/*.test.ts"

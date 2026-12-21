@@ -2,6 +2,7 @@ import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { OAuthState, ISSUER, RESOURCE, MACHINES_RESOURCE, SCOPE, authenticate, discovery, digest, challenge, loadRegistered, resetRegistry } from "../src/oauth.ts";
 import { visible } from "../src/backends.ts";
+import worker from "../src/index.ts";
 import type { OAuthStorage, OAuthTransaction } from "../src/oauth.ts";
 const authorized = async (request: Request, env: any) => (await authenticate(request, env)) !== null;
 
@@ -55,11 +56,21 @@ const ACCESS = { "Cf-Access-Jwt-Assertion": await jwt() };
 // What Access sends for a service token: the token's client id, no email.
 const SERVICE = { "Cf-Access-Jwt-Assertion": await jwt({ email: undefined, common_name: "registrar.access" }) };
 
-function setup() {
-  const storage = new MemoryStorage();
-  const env = { OAUTH_GENERATION: "test-generation", ACCESS_TEAM_DOMAIN: team, ACCESS_AUD: aud };
+const custom = "https://mcp.yician0629.com";
+const customAud = "test-custom-aud";
+const CUSTOM_ACCESS = { "Cf-Access-Jwt-Assertion": await jwt({ aud: [customAud] }) };
+
+function setup(issuer = ISSUER, storage = new MemoryStorage()) {
+  const resource = `${issuer}/mcp`;
+  const owner = issuer === custom ? CUSTOM_ACCESS : ACCESS;
+  const env = { OAUTH_GENERATION: "test-generation", ACCESS_TEAM_DOMAIN: team, ACCESS_AUD: aud, CUSTOM_ACCESS_AUD: customAud };
   const state = new OAuthState({ storage }, env);
-  const send = (path: string, init?: RequestInit) => state.fetch(new Request(`${ISSUER}${path}`, init));
+  const send = (path: string, init?: RequestInit) => state.fetch(new Request(`${issuer}${path}`, init));
+  const binding = { idFromName: () => "oauth", get: () => ({
+    fetch: (input: string | Request, init?: RequestInit) => state.fetch(new Request(input, init)),
+  }) };
+  const gateway = (path: string, init?: RequestInit) =>
+    worker.fetch(new Request(`${issuer}${path}`, init), { ...env, OAUTH_STATE: binding } as any);
   const post = (path: string, body: Record<string, string>, headers: Record<string, string> = {}) => send(path, {
     method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", ...headers }, body: new URLSearchParams(body),
   });
@@ -68,7 +79,7 @@ function setup() {
     return { response, body: await response.json() as Record<string, any> };
   };
   const begin = async (client: string, extra: Record<string, string> = {}) => {
-    const params = new URLSearchParams({ client_id: client, redirect_uri: redirect, response_type: "code", resource: RESOURCE,
+    const params = new URLSearchParams({ client_id: client, redirect_uri: redirect, response_type: "code", resource,
       scope: SCOPE, code_challenge_method: "S256", code_challenge: await digest(verifier), state: "state-value", ...extra });
     const response = await send(`/oauth/authorize?${params}`);
     const html = await response.text();
@@ -77,8 +88,8 @@ function setup() {
     return { response, html, flow, cookie };
   };
   // The browser path: the confirmation page, then its form POST with the CSRF cookie.
-  const confirm = (flow: string, access: Record<string, string> = ACCESS) => send(`/oauth/approve?flow=${flow}`, { headers: access });
-  const approve = (flow: string, cookie: string, extra: Record<string, string> = {}, origin = ISSUER, access: Record<string, string> = ACCESS) =>
+  const confirm = (flow: string, access: Record<string, string> = owner) => send(`/oauth/approve?flow=${flow}`, { headers: access });
+  const approve = (flow: string, cookie: string, extra: Record<string, string> = {}, origin = issuer, access: Record<string, string> = owner) =>
     post("/oauth/approve", { flow, decision: "approve", ...extra }, { Origin: origin, Cookie: cookie, ...access });
   // The scripted path: no Origin, the Access session only.
   const script = (flow: string, extra: Record<string, string> = {}, access: Record<string, string> = ACCESS) => post("/oauth/approve", { flow, ...extra }, access);
@@ -90,17 +101,17 @@ function setup() {
     assert.equal(approval.status, 303);
     const callback = new URL(approval.headers.get("Location")!);
     assert.equal(callback.searchParams.get("state"), "state-value");
-    assert.equal(callback.searchParams.get("iss"), ISSUER);
+    assert.equal(callback.searchParams.get("iss"), issuer);
     return { client, code: callback.searchParams.get("code")! };
   };
   const exchange = (client: string, code: string, extra: Record<string, string> = {}) => post("/oauth/token", {
-    grant_type: "authorization_code", client_id: client, code, code_verifier: verifier, redirect_uri: redirect, resource: RESOURCE, ...extra,
+    grant_type: "authorization_code", client_id: client, code, code_verifier: verifier, redirect_uri: redirect, resource, ...extra,
   });
   const refresh = (client: string, token: string, extra: Record<string, string> = {}) => post("/oauth/token", {
-    grant_type: "refresh_token", client_id: client, refresh_token: token, resource: RESOURCE, ...extra,
+    grant_type: "refresh_token", client_id: client, refresh_token: token, resource, ...extra,
   });
   const check = (token: string) => send("/internal/verify", { method: "POST", body: token });
-  return { storage, state, env, send, post, register, begin, confirm, approve, script, grant, exchange, refresh, check };
+  return { issuer, resource, owner, gateway, storage, state, env, send, post, register, begin, confirm, approve, script, grant, exchange, refresh, check };
 }
 
 test("OAuth discovery binds the MCP resource, advertises PKCE and refresh, and challenges clients", async () => {
@@ -395,6 +406,24 @@ test("unapproved registrations expire and recover capacity; approved clients sta
   assert.ok(await approved.storage.get(`client:${grant.client}`));
 });
 
+test("dual origins keep expired registrations visible to the original cleanup and recover both slots", async (t) => {
+  const original = setup();
+  const alternate = setup(custom, original.storage);
+  const client = (await alternate.register()).body.client_id;
+  assert.equal((await original.register()).response.status, 201);
+  assert.equal((await original.begin(`custom:${client}`)).response.status, 400);
+  const { flow } = await alternate.begin(client);
+  const key = `custom:flow:${flow}`;
+  assert.ok(await original.storage.get(key));
+  // The previous version only decrements the shared count for expired keys under client:.
+  assert.equal((await original.storage.list({ prefix: "client:" })).size, 2);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 25 * 60 * 60 * 1000 });
+  await original.state.alarm();
+  assert.equal(await original.storage.get("client-count"), 0);
+  assert.equal(await original.storage.get(key), undefined);
+  assert.equal((await alternate.begin(client)).response.status, 400);
+});
+
 test("registration rate limits apply globally across distinct source IPs", async () => {
   const f = setup();
   const register = (ip: string) => f.send("/oauth/register", { method: "POST", headers: { "CF-Connecting-IP": ip }, body: JSON.stringify({ redirect_uris: [redirect] }) });
@@ -419,6 +448,183 @@ test("a script holding the Access session approves without the consent form and 
 
 const muse = "https://agent.meta.ai/api/hatch/oauth/callback";
 const claude = "https://claude.ai/api/mcp/auth_callback";
+
+test("dual origins advertise only their own endpoints and reject other hosts and private paths", async () => {
+  for (const issuer of [ISSUER, custom]) {
+    const { gateway } = setup(issuer);
+    const headers = { "X-Forwarded-Host": "untrusted.example", Forwarded: "host=untrusted.example" };
+    const meta = await (await gateway("/.well-known/oauth-authorization-server", { headers })).json() as any;
+    assert.equal(meta.issuer, issuer);
+    for (const [name, path] of Object.entries({ authorization: "authorize", registration: "register", token: "token", revocation: "revoke" })) {
+      assert.equal(meta[`${name}_endpoint`], `${issuer}/oauth/${path}`);
+    }
+    for (const path of ["/mcp", ...(issuer === ISSUER ? ["/machines/mcp"] : [])]) {
+      const url = `/.well-known/oauth-protected-resource${path}`;
+      const metadata = await (await gateway(url)).json() as any;
+      assert.equal(metadata.resource, issuer + path);
+      assert.deepEqual(metadata.authorization_servers, [issuer]);
+      for (const method of ["GET", "POST"]) {
+        const denied = await gateway(path, { method, headers });
+        assert.equal(denied.status, 401);
+        assert.ok(denied.headers.get("WWW-Authenticate")?.includes(`resource_metadata="${issuer}${url}"`));
+      }
+    }
+    assert.equal((await gateway("/internal/backends")).status, 404);
+  }
+  for (const host of [custom + ".example", custom + ":8443", custom.replace("https:", "http:"), "https://other.example"]) {
+    const { gateway } = setup(host);
+    for (const path of ["/mcp", "/.well-known/oauth-authorization-server", "/oauth/register", "/admin"]) {
+      assert.equal((await gateway(path, { headers: { ...ACCESS, "X-Forwarded-Host": new URL(custom).host } })).status, 404);
+    }
+  }
+  const alternate = setup(custom);
+  for (const path of ["/machines/mcp", "/.well-known/oauth-protected-resource/machines/mcp", "/admin", "/admin/api/list_connectors",
+    "/backends", "/backends/test", "/oauth/continue", "/oauth/wait.js"]) {
+    for (const method of ["GET", "POST", "OPTIONS"]) {
+      assert.equal((await alternate.gateway(path, { method, headers: ACCESS })).status, 404, `${method} ${path}`);
+    }
+  }
+  assert.equal((await setup().gateway("/admin/api/list_connectors", { headers: CUSTOM_ACCESS })).status, 403);
+  assert.equal((await setup().gateway("/backends", { headers: CUSTOM_ACCESS })).status, 403);
+});
+
+function initialize(f: ReturnType<typeof setup>, token: string, path = "/mcp") {
+  return f.gateway(path, { method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {
+      protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" },
+    } }),
+  });
+}
+
+for (const issuer of [ISSUER, custom]) {
+  test(`dual origins isolate approval, exchange, refresh, MCP and revocation for ${issuer}`, async (t) => {
+    t.after(resetRegistry);
+    const f = setup(issuer);
+    const other = setup(issuer === custom ? ISSUER : custom, f.storage);
+    const original = issuer === ISSUER ? f : other;
+    const metadata = { redirect_uris: [redirect, muse] };
+    const client = (await f.register(metadata)).body.client_id as string;
+    const foreign = (await other.register(metadata)).body.client_id as string;
+    assert.equal((await other.begin(client)).response.status, 400);
+    assert.equal((await f.begin(client, { resource: other.resource })).response.status, 400);
+    assert.equal((await f.begin(client, { resource: f.resource + "/" })).response.status, 400);
+    if (issuer === custom) assert.equal((await f.begin(client, { resource: MACHINES_RESOURCE })).response.status, 400);
+    const { response, flow, cookie, html } = await f.begin(client, { redirect_uri: muse });
+    assert.equal(response.status, 200);
+    assert.ok(flow && cookie);
+    assert.doesNotMatch(response.headers.get("set-cookie")!, /domain=/i);
+    assert.equal((await f.confirm(flow, other.owner)).status, 403);
+    assert.equal((await f.approve(flow, cookie, {}, issuer, other.owner)).status, 403);
+    assert.equal((await f.approve(flow, cookie, {}, other.issuer)).status, 403);
+    assert.equal((await f.approve(flow, "")).status, 403);
+    assert.equal((await other.confirm(flow)).status, 400);
+    assert.equal((await other.approve(flow, cookie)).status, 403);
+    if (issuer === custom) {
+      assert.doesNotMatch(html, /\/oauth\/continue/);
+      assert.equal((await f.script(flow, {}, f.owner)).status, 403);
+      const pending = await (await original.send("/admin/api/list_pending", { headers: ACCESS })).json() as any;
+      assert.deepEqual(pending.value, []);
+      assert.equal((await original.send("/admin/api/approve_flow", { method: "POST", headers: { ...ACCESS, "Content-Type": "application/json" },
+        body: JSON.stringify({ flow }) })).status, 404);
+      assert.equal((await original.post("/oauth/continue", { flow }, { Cookie: cookie, Origin: ISSUER })).status, 403);
+    }
+    assert.equal((await f.confirm(flow)).status, 200);
+    const approval = await f.approve(flow, cookie, { profile: "personal" });
+    assert.equal(approval.status, 303);
+    const callback = new URL(approval.headers.get("Location")!);
+    assert.equal(callback.origin + callback.pathname, muse);
+    assert.equal(callback.searchParams.get("iss"), issuer);
+    assert.equal(callback.searchParams.get("state"), "state-value");
+    const code = callback.searchParams.get("code")!;
+    const options = { redirect_uri: muse };
+    assert.equal((await other.exchange(client, code, { ...options, resource: f.resource })).status, 400);
+    assert.equal((await other.exchange(foreign, code, options)).status, 400);
+    assert.equal((await f.exchange(client, code, { ...options, resource: other.resource })).status, 400);
+    assert.equal((await f.exchange(client, code, { ...options, code_verifier: "x".repeat(43) })).status, 400);
+    const exchanged = await f.exchange(client, code, options);
+    assert.equal(exchanged.status, 200);
+    const tokens = await exchanged.json() as any;
+    assert.equal((await f.exchange(client, code, options)).status, 400);
+    const verify = async (token: string) => {
+      assert.equal((await initialize(other, token)).status, 401);
+      assert.equal((await initialize(original, token, "/machines/mcp")).status, 401);
+      const own = await initialize(f, token);
+      assert.equal(own.status, 200);
+      assert.match(await own.text(), /"protocolVersion":"2025-11-25"/);
+      const info = await (await f.send(`/internal/verify?resource=${encodeURIComponent(f.resource)}`, { method: "POST", body: token })).json() as any;
+      assert.equal(info.client, "muse-web");
+      assert.equal(info.profile, "personal");
+    };
+    for (const token of [tokens.access_token, tokens.refresh_token]) {
+      assert.equal((await other.post("/oauth/revoke", { token, client_id: client })).status, 200);
+    }
+    await verify(tokens.access_token);
+    const wrongHostRefresh = async () => {
+      assert.equal((await other.refresh(client, tokens.refresh_token, { resource: f.resource })).status, 400);
+      assert.equal((await other.refresh(foreign, tokens.refresh_token)).status, 400);
+      assert.equal((await f.refresh(client, tokens.refresh_token, { resource: other.resource })).status, 400);
+    };
+    await wrongHostRefresh();
+    const rotated = await f.refresh(client, tokens.refresh_token);
+    assert.equal(rotated.status, 200);
+    const next = await rotated.json() as any;
+    await wrongHostRefresh(); // A replay sent to the wrong issuer must not revoke the family.
+    await verify(next.access_token);
+    const grants = await (await original.gateway("/admin/api/list_connectors", { headers: ACCESS })).json() as any;
+    assert.equal(grants.value[0].resource, issuer === custom ? f.resource : "/mcp");
+    assert.equal((await f.post("/oauth/revoke", { token: next.refresh_token, client_id: client })).status, 200);
+    assert.equal((await initialize(f, next.access_token)).status, 401);
+    assert.equal((await f.refresh(client, next.refresh_token)).status, 400);
+  });
+}
+
+test("only the original issuer can revoke an old grant that has no resource field", async () => {
+  const f = setup();
+  const { client, code } = await f.grant();
+  const { refresh_token } = await (await f.exchange(client, code)).json();
+  const token = await f.storage.get<any>(`refresh:${await digest(refresh_token)}`);
+  const key = `family:${token.family}`;
+  const family = await f.storage.get<any>(key);
+  delete family.resource;
+  await f.storage.put(key, family);
+
+  const revoked = async () => {
+    const response = await f.gateway("/admin/api/list_connectors", { headers: ACCESS });
+    return (await response.json()).value[0].revoked;
+  };
+  const params = { token: refresh_token, client_id: client };
+  assert.equal((await setup(custom, f.storage).post("/oauth/revoke", params)).status, 200);
+  assert.equal(await revoked(), false);
+  assert.equal((await f.post("/oauth/revoke", params)).status, 200);
+  assert.equal(await revoked(), true);
+});
+
+test("dual origins require a dedicated owner Access audience at the custom approval page", async () => {
+  const f = setup(custom);
+  const client = (await f.register()).body.client_id;
+  const { flow, cookie } = await f.begin(client);
+  const service = { "Cf-Access-Jwt-Assertion": await jwt({ email: undefined, common_name: "registrar.access", aud: [customAud] }) };
+  const both = { "Cf-Access-Jwt-Assertion": await jwt({ aud: [aud, customAud] }) };
+  assert.equal((await setup().gateway("/admin/api/list_connectors", { headers: both })).status, 403);
+  for (const headers of [{}, service, both]) {
+    assert.equal((await f.confirm(flow, headers)).status, 403);
+    assert.equal((await f.approve(flow, cookie, {}, custom, headers)).status, 403);
+  }
+  for (const audience of ["", aud]) {
+    f.env.CUSTOM_ACCESS_AUD = audience;
+    assert.equal((await f.confirm(flow, ACCESS)).status, 403);
+    assert.equal((await f.approve(flow, cookie, {}, custom, ACCESS)).status, 403);
+  }
+  f.env.CUSTOM_ACCESS_AUD = customAud;
+  const denied = await f.approve(flow, cookie, { decision: "deny" });
+  assert.equal(denied.status, 303);
+  const url = new URL(denied.headers.get("Location")!);
+  assert.equal(url.searchParams.get("error"), "access_denied");
+  assert.equal(url.searchParams.get("iss"), custom);
+  assert.equal(url.searchParams.has("code"), false);
+});
+
 for (const { callbacks, selected, tag } of [
   { callbacks: [claude, redirect], selected: redirect, tag: "chatgpt-web" },
   { callbacks: [muse], selected: muse, tag: "muse-web" },

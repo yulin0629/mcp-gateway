@@ -36,7 +36,7 @@ export interface GrantView {
   tag?: string;
   clientName: string;
   label?: string;
-  /** The path of the resource the grant is for: /mcp or /machines/mcp. */
+  /** Original grants keep their path. Custom-domain grants show the full URL to distinguish the two /mcp endpoints. */
   resource: string;
   profile: string;
   allowedProfiles: string[];
