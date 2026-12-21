@@ -412,11 +412,15 @@ test("dual origins keep expired registrations visible to the original cleanup an
   const client = (await alternate.register()).body.client_id;
   assert.equal((await original.register()).response.status, 201);
   assert.equal((await original.begin(`custom:${client}`)).response.status, 400);
+  const { flow } = await alternate.begin(client);
+  const key = `custom:flow:${flow}`;
+  assert.ok(await original.storage.get(key));
   // The previous version only decrements the shared count for expired keys under client:.
   assert.equal((await original.storage.list({ prefix: "client:" })).size, 2);
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 25 * 60 * 60 * 1000 });
   await original.state.alarm();
   assert.equal(await original.storage.get("client-count"), 0);
+  assert.equal(await original.storage.get(key), undefined);
   assert.equal((await alternate.begin(client)).response.status, 400);
 });
 
